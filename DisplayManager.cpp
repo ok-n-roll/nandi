@@ -1,4 +1,5 @@
 #include "DisplayManager.h"
+#include "Config.h"
 #include <Wire.h>
 
 DisplayManager::DisplayManager(int scl, int sda)
@@ -6,6 +7,7 @@ DisplayManager::DisplayManager(int scl, int sda)
 
 void DisplayManager::begin() {
   Wire.begin(_sda, _scl);
+  Wire.setTimeOut(1000); // 1 sec timeout for I2C to prevent freezes on EMI noise
   if (!_display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
     Serial.println(F("SSD1306 allocation failed! Display disabled."));
     _initialized = false;
@@ -98,7 +100,7 @@ void DisplayManager::update(GPSManager& gps, DHTManager& dht) {
 
   _display.setTextSize(1);
   _display.setCursor(0, 20);
-  _display.print("v-1");
+  _display.print(FIRMWARE_VERSION);
   _display.setCursor(0, 30);
   for (int i = 0; i < _animationFrame; i++)
     _display.print(".");
@@ -151,5 +153,46 @@ void DisplayManager::update(GPSManager& gps, DHTManager& dht) {
   printOdometer(gps.getDailyOdometer(), 0, 50, false);
   printOdometer(gps.getTotalOdometer(), 0, 50, true);
 
+  _display.display();
+}
+
+void DisplayManager::showOTAProgress(int percent) {
+  if (!_initialized) return;
+  _isPoweredOn = true;
+  _display.ssd1306_command(SSD1306_DISPLAYON);
+  _display.clearDisplay();
+  _display.setTextColor(WHITE);
+  
+  _display.setTextSize(1);
+  _display.setCursor(18, 5);
+  _display.print("OTA UPDATE...");
+
+  // Progress Bar Frame
+  _display.drawRect(10, 24, 108, 14, WHITE);
+  int fillW = map(constrain(percent, 0, 100), 0, 100, 0, 104);
+  if (fillW > 0) {
+    _display.fillRect(12, 26, fillW, 10, WHITE);
+  }
+
+  _display.setTextSize(2);
+  String pStr = String(percent) + "%";
+  int16_t x1, y1;
+  uint16_t w, h;
+  _display.getTextBounds(pStr, 0, 0, &x1, &y1, &w, &h);
+  _display.setCursor((SCREEN_WIDTH - w) / 2, 45);
+  _display.print(pStr);
+
+  _display.display();
+}
+
+void DisplayManager::showOTAMessage(const String &msg) {
+  if (!_initialized) return;
+  _isPoweredOn = true;
+  _display.ssd1306_command(SSD1306_DISPLAYON);
+  _display.clearDisplay();
+  _display.setTextColor(WHITE);
+  _display.setTextSize(1);
+  _display.setCursor(0, 20);
+  _display.println(msg);
   _display.display();
 }

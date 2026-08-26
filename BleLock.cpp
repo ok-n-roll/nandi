@@ -258,6 +258,12 @@ void BleLock::loop() {
     startAdvertising();
   }
 
+  static unsigned long lastAdvCheck = 0;
+  if (!_bleConnected && millis() - lastAdvCheck > 5000) {
+    lastAdvCheck = millis();
+    startAdvertising();
+  }
+
   if (_relayOffGraceActive && millis() >= _relayOffAtMs) {
     _relayOffGraceActive = false;
     _relay.set(false);
@@ -353,19 +359,13 @@ void BleLock::clearOwnerAndBonds() {
     return;
   }
 
-  esp_ble_bond_dev_t *devices = (esp_ble_bond_dev_t *)malloc(sizeof(esp_ble_bond_dev_t) * count);
-  if (devices == nullptr) {
-    Serial.println("Owner cleared. Could not allocate bond list.");
-    return;
-  }
-
-  int listSize = count;
+  esp_ble_bond_dev_t devices[15];
+  int listSize = count > 15 ? 15 : count;
   if (esp_ble_get_bond_device_list(&listSize, devices) == ESP_OK) {
     for (int i = 0; i < listSize; i++) {
       removeBond(devices[i].bd_addr);
     }
   }
-  free(devices);
 
   Serial.println("Owner and all BLE bonds cleared.");
 }
@@ -433,14 +433,9 @@ bool BleLock::saveOwnerFromBondedPeer(const esp_bd_addr_t peerAddress, const Str
     return false;
   }
 
-  esp_ble_bond_dev_t *devices = (esp_ble_bond_dev_t *)malloc(sizeof(esp_ble_bond_dev_t) * count);
-  if (devices == nullptr) {
-    logLine("Owner bond not found (" + reason + "): malloc");
-    return false;
-  }
-
+  esp_ble_bond_dev_t devices[15];
   bool saved = false;
-  int listSize = count;
+  int listSize = count > 15 ? 15 : count;
   if (esp_ble_get_bond_device_list(&listSize, devices) == ESP_OK) {
     for (int i = 0; i < listSize; i++) {
       bool matchesPeer = addressesEqual(devices[i].bd_addr, peerAddress) ||
@@ -456,7 +451,6 @@ bool BleLock::saveOwnerFromBondedPeer(const esp_bd_addr_t peerAddress, const Str
     }
   }
 
-  free(devices);
   return saved;
 }
 
@@ -466,13 +460,9 @@ String BleLock::findPeerIrk(const esp_bd_addr_t peerAddress) {
     return "";
   }
 
-  esp_ble_bond_dev_t *devices = (esp_ble_bond_dev_t *)malloc(sizeof(esp_ble_bond_dev_t) * count);
-  if (devices == nullptr) {
-    return "";
-  }
-
+  esp_ble_bond_dev_t devices[15];
   String irk;
-  int listSize = count;
+  int listSize = count > 15 ? 15 : count;
   if (esp_ble_get_bond_device_list(&listSize, devices) == ESP_OK) {
     for (int i = 0; i < listSize; i++) {
       if (addressesEqual(devices[i].bd_addr, peerAddress) ||
@@ -483,7 +473,6 @@ String BleLock::findPeerIrk(const esp_bd_addr_t peerAddress) {
     }
   }
 
-  free(devices);
   return irk;
 }
 
@@ -494,13 +483,8 @@ void BleLock::dumpBondList(const String &reason) {
     return;
   }
 
-  esp_ble_bond_dev_t *devices = (esp_ble_bond_dev_t *)malloc(sizeof(esp_ble_bond_dev_t) * count);
-  if (devices == nullptr) {
-    logLine("Bond dump failed: malloc");
-    return;
-  }
-
-  int listSize = count;
+  esp_ble_bond_dev_t devices[15];
+  int listSize = count > 15 ? 15 : count;
   if (esp_ble_get_bond_device_list(&listSize, devices) == ESP_OK) {
     for (int i = 0; i < listSize; i++) {
       String bondedAddress = addressToString(devices[i].bd_addr);
@@ -516,8 +500,6 @@ void BleLock::dumpBondList(const String &reason) {
   } else {
     logLine("Bond dump failed: esp_ble_get_bond_device_list");
   }
-
-  free(devices);
 }
 
 void BleLock::removeNonOwnerBonds() {
@@ -526,12 +508,8 @@ void BleLock::removeNonOwnerBonds() {
     return;
   }
 
-  esp_ble_bond_dev_t *devices = (esp_ble_bond_dev_t *)malloc(sizeof(esp_ble_bond_dev_t) * count);
-  if (devices == nullptr) {
-    return;
-  }
-
-  int listSize = count;
+  esp_ble_bond_dev_t devices[15];
+  int listSize = count > 15 ? 15 : count;
   if (esp_ble_get_bond_device_list(&listSize, devices) == ESP_OK) {
     for (int i = 0; i < listSize; i++) {
       String bondedAddress = addressToString(devices[i].bd_addr);
@@ -545,8 +523,6 @@ void BleLock::removeNonOwnerBonds() {
       }
     }
   }
-
-  free(devices);
 }
 
 void BleLock::removeBond(const esp_bd_addr_t address) {

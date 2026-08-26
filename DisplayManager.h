@@ -13,6 +13,8 @@ public:
     void begin();
     void update(GPSManager& gps, DHTManager& dht);
     void setPower(bool on);
+    void showOTAProgress(int percent);
+    void showOTAMessage(const String &msg);
 
 private:
     Adafruit_SSD1306 _display;

@@ -10,6 +10,8 @@ const char *const OTA_HOSTNAME = "Nandi";
 const char *const OTA_PASSWORD = "oprst8090";
 
 const char *const BLE_DEVICE_NAME = "Nandi";
+const char *const FIRMWARE_VERSION = "v-2";
+const int FIRMWARE_VERSION_NUM = 2;
 
 // Most relay modules are active HIGH. Change this to LOW if your relay is
 // active LOW.
@@ -17,7 +19,8 @@ const int RELAY_ACTIVE_LEVEL = HIGH;
 const uint32_t OWNER_RESET_VERSION = 3;
 const unsigned long UNKNOWN_AUTH_TIMEOUT_MS = 30000;
 const unsigned long FIRST_OWNER_AUTH_TIMEOUT_MS = 30000;
-const unsigned long RELAY_OFF_GRACE_MS = 10000;
+const unsigned long RELAY_OFF_GRACE_MS = 60000; // 60 seconds grace period before shutting relay off on BLE drop
+const unsigned long WIFI_AP_TIMEOUT_MS = 180000; // 3 minutes AP timeout to prevent overheating
 
 // Hardware pins
 const int DHT_PIN = 33;

@@ -5,8 +5,8 @@
 #include <WiFiClientSecure.h>
 
 WebServerManager::WebServerManager(RelayController &relay, BleLock &bleLock,
-                                   GPSManager &gps, DHTManager &dht)
-    : _relay(relay), _bleLock(bleLock), _gps(gps), _dht(dht), _server(80) {}
+                                   GPSManager &gps, DHTManager &dht, DisplayManager &display)
+    : _relay(relay), _bleLock(bleLock), _gps(gps), _dht(dht), _display(display), _server(80) {}
 
 void WebServerManager::begin() {
   // Load saved OTA & WiFi settings
@@ -19,8 +19,12 @@ void WebServerManager::begin() {
 
   WiFi.mode(WIFI_AP);
   WiFi.softAP("Nandi", "oprst8090");
+  _wifiActive = true;
+  _wifiOnTime = millis();
+  _lastActivityMs = millis();
 
   _server.on("/", HTTP_GET, [this]() {
+    _lastActivityMs = millis();
     String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta "
                   "name='viewport' content='width=device-width, "
                   "initial-scale=1.0'><title>Nandi</title>";
@@ -176,8 +180,19 @@ void WebServerManager::begin() {
 }
 
 void WebServerManager::loop() {
-  _server.handleClient();
-  ElegantOTA.loop();
+  if (_wifiActive) {
+    _server.handleClient();
+    ElegantOTA.loop();
+
+    if (WiFi.softAPgetStationNum() > 0) {
+      _lastActivityMs = millis();
+    } else if (millis() - _lastActivityMs > WIFI_AP_TIMEOUT_MS && !_triggerCloudUpdate) {
+      Serial.println("WiFi AP timeout reached (3 min). Disabling WiFi radio to prevent overheating.");
+      WiFi.softAPdisconnect(true);
+      WiFi.mode(WIFI_OFF);
+      _wifiActive = false;
+    }
+  }
 
   if (_triggerCloudUpdate) {
     _triggerCloudUpdate = false;
@@ -187,12 +202,9 @@ void WebServerManager::loop() {
 
 void WebServerManager::handleCloudUpdate() {
   Serial.println("Starting HTTP Cloud Update...");
+  _display.showOTAMessage("Connecting WiFi...");
 
-  // 1. Stop BLE completely to free heap memory
-  _bleLock.stop();
-  delay(500);
-
-  // 2. Connect to home WiFi
+  // 1. Connect to WiFi without stopping BLE so relay stays active
   Serial.print("Connecting to Home WiFi: ");
   Serial.println(_wifiSsid);
 
@@ -208,34 +220,36 @@ void WebServerManager::handleCloudUpdate() {
   }
 
   if (WiFi.status() != WL_CONNECTED) {
-    Serial.println(
-        "\nFailed to connect to Home WiFi. Reverting to normal AP mode.");
+    Serial.println("\nFailed to connect to WiFi. Reverting to AP mode.");
+    _display.showOTAMessage("WiFi Fail!");
+    delay(2000);
     WiFi.mode(WIFI_AP);
     return;
   }
 
   Serial.println("\nWiFi Connected! Downloading update from URL...");
   Serial.println(_firmwareUrl);
+  _display.showOTAProgress(0);
 
-  // 3. Launch secure HTTPS client for GitHub (bypassing SSL verification for
-  // convenience and simplicity)
+  // 2. Launch secure HTTPS client for GitHub (bypassing SSL verification for convenience)
   WiFiClientSecure client;
-  client.setInsecure(); // No certificate verification
+  client.setInsecure();
 
-  // 4. Trigger HTTP Update
+  // 3. Trigger HTTP Update with progress on OLED display
   httpUpdate.rebootOnUpdate(true);
-
-  // Добавляем логирование прогресса для отладки
-  httpUpdate.onProgress([](int cur, int total) {
-    Serial.printf("Update progress: %d%%\n", (cur * 100) / total);
+  httpUpdate.onProgress([this](int cur, int total) {
+    int percent = (cur * 100) / total;
+    _display.showOTAProgress(percent);
+    Serial.printf("Update progress: %d%%\n", percent);
   });
 
   t_httpUpdate_return ret = httpUpdate.update(client, _firmwareUrl);
 
   if (ret == HTTP_UPDATE_FAILED) {
-    Serial.printf("HTTP Update failed: (%d): %s\n", httpUpdate.getLastError(),
+    Serial.printf("HTTP Update failed (%d): %s\n", httpUpdate.getLastError(),
                   httpUpdate.getLastErrorString().c_str());
-    // Revert to normal state if failed
+    _display.showOTAMessage("Update Failed!");
+    delay(3000);
     WiFi.mode(WIFI_AP);
   }
 }
