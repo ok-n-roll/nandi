@@ -18,6 +18,8 @@ public:
 
 private:
   void handleCloudUpdate();
+  void checkAutoUpdate();
+  void connectWifiSTA();
 
   RelayController &_relay;
   BleLock &_bleLock;
@@ -26,12 +28,12 @@ private:
   DisplayManager &_display;
   WebServer _server;
 
-
-
   bool _triggerCloudUpdate = false;
   bool _wifiActive = true;
+  bool _staConnected = false;
   unsigned long _wifiOnTime = 0;
   unsigned long _lastActivityMs = 0;
+  unsigned long _lastAutoCheckMs = 0;
   String _wifiSsid;
   String _wifiPass;
   String _firmwareUrl;

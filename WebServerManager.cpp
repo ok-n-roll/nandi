@@ -1,5 +1,7 @@
 #include "WebServerManager.h"
 #include <HTTPUpdate.h>
+#include <HTTPClient.h>
+#include <ESPmDNS.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -17,11 +19,21 @@ void WebServerManager::begin() {
   _firmwareUrl = otaPrefs.getString("url", "");
   otaPrefs.end();
 
-  WiFi.mode(WIFI_AP);
+  if (_firmwareUrl.length() == 0) {
+    _firmwareUrl = "https://raw.githubusercontent.com/ok-n-roll/nandi/main/build/Nandi.ino.bin";
+  }
+
+  WiFi.mode(WIFI_AP_STA);
   WiFi.softAP("Nandi", "oprst8090");
   _wifiActive = true;
   _wifiOnTime = millis();
   _lastActivityMs = millis();
+
+  if (_wifiSsid.length() > 0) {
+    Serial.print("Connecting background WiFi STA: ");
+    Serial.println(_wifiSsid);
+    WiFi.begin(_wifiSsid.c_str(), _wifiPass.c_str());
+  }
 
   _server.on("/", HTTP_GET, [this]() {
     _lastActivityMs = millis();
@@ -180,23 +192,78 @@ void WebServerManager::begin() {
 }
 
 void WebServerManager::loop() {
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!_staConnected) {
+      _staConnected = true;
+      if (MDNS.begin("nandi")) {
+        Serial.println("mDNS responder started: http://nandi.local");
+      }
+      Serial.print("WiFi STA Connected! IP Address: ");
+      Serial.println(WiFi.localIP());
+      _lastAutoCheckMs = millis();
+      checkAutoUpdate();
+    } else if (millis() - _lastAutoCheckMs > 300000) { // Periodic check every 5 minutes
+      _lastAutoCheckMs = millis();
+      checkAutoUpdate();
+    }
+  } else {
+    _staConnected = false;
+  }
+
   if (_wifiActive) {
     _server.handleClient();
     ElegantOTA.loop();
 
     if (WiFi.softAPgetStationNum() > 0) {
       _lastActivityMs = millis();
-    } else if (millis() - _lastActivityMs > WIFI_AP_TIMEOUT_MS && !_triggerCloudUpdate) {
-      Serial.println("WiFi AP timeout reached (3 min). Disabling WiFi radio to prevent overheating.");
+    } else if (millis() - _lastActivityMs > WIFI_AP_TIMEOUT_MS && !_triggerCloudUpdate && !_staConnected) {
+      Serial.println("WiFi AP timeout reached (3 min). Disabling AP mode to save power.");
       WiFi.softAPdisconnect(true);
-      WiFi.mode(WIFI_OFF);
-      _wifiActive = false;
+      if (!_staConnected) {
+        WiFi.mode(WIFI_OFF);
+        _wifiActive = false;
+      } else {
+        WiFi.mode(WIFI_STA);
+      }
     }
   }
 
   if (_triggerCloudUpdate) {
     _triggerCloudUpdate = false;
     handleCloudUpdate();
+  }
+}
+
+void WebServerManager::checkAutoUpdate() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  Serial.println("Checking GitHub for firmware updates...");
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+
+  if (http.begin(client, VERSION_CHECK_URL)) {
+    int httpCode = http.GET();
+    if (httpCode == HTTP_CODE_OK) {
+      String payload = http.getString();
+      payload.trim();
+      int remoteVer = payload.toInt();
+      Serial.printf("GitHub Version: %d (Current: %d)\n", remoteVer, FIRMWARE_VERSION_NUM);
+
+      if (remoteVer > FIRMWARE_VERSION_NUM) {
+        Serial.println("New version detected on GitHub! Starting auto-update...");
+        _display.showOTAMessage("NEW VERSION v-" + String(remoteVer) + "!");
+        delay(2000);
+        handleCloudUpdate();
+      } else {
+        Serial.println("Firmware is up to date.");
+      }
+    } else {
+      Serial.printf("Version check HTTP error: %d\n", httpCode);
+    }
+    http.end();
+  } else {
+    Serial.println("Unable to connect to version check URL.");
   }
 }
 
@@ -208,15 +275,17 @@ void WebServerManager::handleCloudUpdate() {
   Serial.print("Connecting to Home WiFi: ");
   Serial.println(_wifiSsid);
 
-  WiFi.disconnect();
-  WiFi.mode(WIFI_AP_STA); // Keep AP active, but act as client too
-  WiFi.begin(_wifiSsid.c_str(), _wifiPass.c_str());
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.disconnect();
+    WiFi.mode(WIFI_AP_STA); // Keep AP active, but act as client too
+    WiFi.begin(_wifiSsid.c_str(), _wifiPass.c_str());
 
-  int retries = 0;
-  while (WiFi.status() != WL_CONNECTED && retries < 20) {
-    delay(1000);
-    Serial.print(".");
-    retries++;
+    int retries = 0;
+    while (WiFi.status() != WL_CONNECTED && retries < 20) {
+      delay(1000);
+      Serial.print(".");
+      retries++;
+    }
   }
 
   if (WiFi.status() != WL_CONNECTED) {
