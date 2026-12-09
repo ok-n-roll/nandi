@@ -15,10 +15,14 @@ public:
     void loop();
     void stop(); 
     void clearOwnerAndBonds();
+    void enableRecoveryGrace(const char *reason);
+    void setMoving(bool moving);
 
     bool isOwnerAuthenticated() const { return _ownerAuthenticated; }
     bool isConnected() const { return _bleConnected; }
     bool isUnlocked() const { return _bleConnected && _ownerAuthenticated; }
+    bool hasOwner() const { return _ownerIsSet; }
+    bool ownerIrkIsSet() const { return _ownerIrkIsSet; }
 
     // Make friends with Callbacks so they can access private members
     friend class RelayServerCallbacks;
@@ -63,7 +67,9 @@ private:
     bool _waitingForUnknownAuth = false;
     bool _waitingForFirstOwnerAuth = false;
     bool _relayOffGraceActive = false;
+    bool _relayGraceKeepLogged = false;
     bool _disconnectPending = false;
+    bool _moving = false;
     uint16_t _activeConnId = 0xFFFF;
     esp_bd_addr_t _activePeerBdAddr;
     String _activePeerAddress;

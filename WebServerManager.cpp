@@ -1,10 +1,14 @@
 #include "WebServerManager.h"
+#include "DebugManager.h"
 #include <HTTPUpdate.h>
 #include <HTTPClient.h>
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <esp_core_dump.h>
+#include <esp_partition.h>
+#include <esp_task_wdt.h>
 
 WebServerManager::WebServerManager(RelayController &relay, BleLock &bleLock,
                                    GPSManager &gps, DHTManager &dht, DisplayManager &display)
@@ -25,14 +29,18 @@ void WebServerManager::begin() {
 
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP("Nandi", "oprst8090");
+  debug.event(DIAG_EVENT_WIFI_AP_ON, 0);
   _wifiActive = true;
   _wifiOnTime = millis();
   _lastActivityMs = millis();
 
   if (_wifiSsid.length() > 0) {
-    Serial.print("Connecting background WiFi STA: ");
+    Serial.print("Saved WiFi STA credentials for OTA: ");
     Serial.println(_wifiSsid);
-    WiFi.begin(_wifiSsid.c_str(), _wifiPass.c_str());
+    // Do not keep a background STA connection while BLE is active. On some
+    // ESP32 revisions a STA disconnect during BLE operation resets the chip.
+    // The STA link is brought up only for an update check/update, while the
+    // ignition relay is OFF.
   }
 
   _server.on("/", HTTP_GET, [this]() {
@@ -71,6 +79,22 @@ void WebServerManager::begin() {
     }
     html += "</div>";
 
+    // Diagnostics / black box
+    html += "<div class='card'><h2>Диагностика</h2>";
+    html += "<p>Boot #" + String(debug.bootId()) + " | uptime " +
+            debug.formatUptime(debug.uptimeMs()) + "</p>";
+    html += "<p>Причина запуска: <b>" +
+            String(debug.resetReasonName(debug.resetReason())) + "</b></p>";
+    html += "<p>Прошлый запуск: " +
+            debug.formatUptime(debug.previousUptimeMs()) + ", stage: " +
+            String(debug.stageName(debug.previousStage())) + "</p>";
+    html += "<p>Heap: " + String(debug.freeHeap() / 1024) + "K (min " +
+            String(debug.minFreeHeap() / 1024) + "K), max loop gap: " +
+            String(debug.maxLoopGapMs()) + " ms</p>";
+    html += "<p><a href='/diag'>Подробный отчёт</a> | "
+            "<a href='/coredump'>Скачать coredump</a></p>";
+    html += "</div>";
+
     html += "<div class='card'>";
     html +=
         "<p>Суточный пробег: " + String(_gps.getDailyOdometer(), 1) + " км</p>";
@@ -88,6 +112,8 @@ void WebServerManager::begin() {
 
     // Cloud OTA Update Card
     html += "<div class='card'><h2>Обновление прошивки</h2>";
+    html += "<p><small>Обновление перезагружает плату и отключает реле. "
+            "Перед обновлением выключите зажигание.</small></p>";
     html += "<form action='/save-ota' method='POST'>";
     html += "WiFi SSID:<input name='ssid' value='" + _wifiSsid + "'>";
     html += "WiFi Пароль:<input type='password' name='pass' value='" +
@@ -153,6 +179,7 @@ void WebServerManager::begin() {
   });
 
   _server.on("/reset", HTTP_POST, [this]() {
+    debug.event(DIAG_EVENT_WEB_RESET, 0);
     _bleLock.clearOwnerAndBonds();
 
     String html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta "
@@ -184,6 +211,81 @@ void WebServerManager::begin() {
     _server.send(303);
   });
 
+  _server.on("/diag", HTTP_GET, [this]() {
+    String report = debug.buildReport();
+
+    char panicReason[200];
+    if (esp_core_dump_get_panic_reason(panicReason, sizeof(panicReason)) ==
+        ESP_OK) {
+      report += "\nPanic reason: ";
+      report += panicReason;
+      report += "\n";
+    }
+
+    esp_core_dump_summary_t summary;
+    if (esp_core_dump_get_summary(&summary) == ESP_OK) {
+      char task[17];
+      memset(task, 0, sizeof(task));
+      memcpy(task, summary.exc_task, sizeof(summary.exc_task));
+      char line[160];
+      snprintf(line, sizeof(line),
+               "Crash task: %s, PC=0x%08lx, cause=0x%lx, vaddr=0x%lx\n",
+               task, (unsigned long)summary.exc_pc,
+               (unsigned long)summary.ex_info.exc_cause,
+               (unsigned long)summary.ex_info.exc_vaddr);
+      report += line;
+      snprintf(line, sizeof(line), "Backtrace (%lu entries%s):\n",
+               (unsigned long)summary.exc_bt_info.depth,
+               summary.exc_bt_info.corrupted ? ", corrupted" : "");
+      report += line;
+      const uint32_t depth =
+          summary.exc_bt_info.depth > 16 ? 16 : summary.exc_bt_info.depth;
+      for (uint32_t i = 0; i < depth; i++) {
+        snprintf(line, sizeof(line), "  #%lu 0x%08lx\n", (unsigned long)i,
+                 (unsigned long)summary.exc_bt_info.bt[i]);
+        report += line;
+      }
+    }
+
+    _server.send(200, "text/plain; charset=utf-8", report);
+  });
+
+  _server.on("/coredump", HTTP_GET, [this]() {
+    size_t address = 0;
+    size_t size = 0;
+    if (esp_core_dump_image_get(&address, &size) != ESP_OK || size == 0) {
+      _server.send(404, "text/plain; charset=utf-8", "No coredump stored");
+      return;
+    }
+
+    const esp_partition_t *partition = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, NULL);
+    if (partition == nullptr || address < partition->address ||
+        (address - partition->address) + size > partition->size) {
+      _server.send(500, "text/plain; charset=utf-8",
+                   "Coredump partition not found");
+      return;
+    }
+
+    const size_t offset = address - partition->address;
+    _server.sendHeader("Content-Disposition",
+                       "attachment; filename=nandi-coredump.elf");
+    _server.setContentLength(size);
+    _server.send(200, "application/octet-stream", "");
+
+    uint8_t buffer[512];
+    for (size_t sent = 0; sent < size; sent += sizeof(buffer)) {
+      const size_t chunk =
+          (size - sent) > sizeof(buffer) ? sizeof(buffer) : (size - sent);
+      if (esp_partition_read(partition, offset + sent, buffer, chunk) !=
+          ESP_OK) {
+        break;
+      }
+      _server.sendContent((const char *)buffer, chunk);
+      esp_task_wdt_reset();
+    }
+  });
+
   ElegantOTA.onStart([this]() { _bleLock.stop(); });
 
   ElegantOTA.begin(&_server);
@@ -195,19 +297,31 @@ void WebServerManager::loop() {
   if (WiFi.status() == WL_CONNECTED) {
     if (!_staConnected) {
       _staConnected = true;
+      // Serve the web UI over the STA link too (e.g. http://nandi.local).
+      _wifiActive = true;
+      debug.event(DIAG_EVENT_WIFI_STA_CONNECT, (uint32_t)WiFi.status());
       if (MDNS.begin("nandi")) {
         Serial.println("mDNS responder started: http://nandi.local");
+        debug.event(DIAG_EVENT_WIFI_MDNS, 1);
+      } else {
+        debug.event(DIAG_EVENT_WIFI_MDNS, 0);
       }
       Serial.print("WiFi STA Connected! IP Address: ");
       Serial.println(WiFi.localIP());
-      _lastAutoCheckMs = millis();
-      checkAutoUpdate();
-    } else if (millis() - _lastAutoCheckMs > 300000) { // Periodic check every 5 minutes
-      _lastAutoCheckMs = millis();
-      checkAutoUpdate();
     }
   } else {
-    _staConnected = false;
+    if (_staConnected) {
+      _staConnected = false;
+      debug.event(DIAG_EVENT_WIFI_STA_DISCONNECT, (uint32_t)WiFi.status());
+    }
+  }
+
+  // The auto-update check is independent of a permanent STA connection.
+  // checkAutoUpdate() connects to the saved AP only when it is safe and then
+  // disconnects again.
+  if (millis() - _lastAutoCheckMs > 300000) { // Periodic check every 5 minutes
+    _lastAutoCheckMs = millis();
+    checkAutoUpdate();
   }
 
   if (_wifiActive) {
@@ -216,15 +330,24 @@ void WebServerManager::loop() {
 
     if (WiFi.softAPgetStationNum() > 0) {
       _lastActivityMs = millis();
-    } else if (millis() - _lastActivityMs > WIFI_AP_TIMEOUT_MS && !_triggerCloudUpdate && !_staConnected) {
-      Serial.println("WiFi AP timeout reached (3 min). Disabling AP mode to save power.");
+    } else if (_apActive && millis() - _lastActivityMs > WIFI_AP_TIMEOUT_MS &&
+               !_triggerCloudUpdate && !_relay.isOn() &&
+               !_bleLock.isConnected()) {
+      Serial.println("WiFi AP timeout reached (3 min). Stopping SoftAP only; "
+                     "Wi-Fi driver stays alive so BLE is not disturbed.");
+      // Do NOT call WiFi.mode(WIFI_OFF) here. On ESP32, tearing down the
+      // Wi-Fi driver while BLE is active can reset or hang the chip. Stopping
+      // just the SoftAP saves power and leaves the BLE link untouched.
+      // Also never touch the radio while the ignition is ON or a phone is
+      // connected: that is exactly the coexistence case that caused resets.
       WiFi.softAPdisconnect(true);
-      if (!_staConnected) {
-        WiFi.mode(WIFI_OFF);
+      _apActive = false;
+      // Keep serving the web UI over an active STA link. Only stop handling
+      // requests when there is no AP and no STA left to serve.
+      if (WiFi.status() != WL_CONNECTED) {
         _wifiActive = false;
-      } else {
-        WiFi.mode(WIFI_STA);
       }
+      debug.event(DIAG_EVENT_WIFI_AP_OFF, 0);
     }
   }
 
@@ -234,16 +357,77 @@ void WebServerManager::loop() {
   }
 }
 
+bool WebServerManager::ensureStaConnected(uint16_t timeoutSeconds) {
+  if (WiFi.status() == WL_CONNECTED) {
+    return true;
+  }
+  if (_wifiSsid.length() == 0) {
+    return false;
+  }
+
+  Serial.print("Connecting WiFi STA for OTA: ");
+  Serial.println(_wifiSsid);
+  WiFi.begin(_wifiSsid.c_str(), _wifiPass.c_str());
+
+  const unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - start < timeoutSeconds * 1000UL) {
+    esp_task_wdt_reset();
+    delay(250);
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    _staConnected = true;
+    _wifiActive = true;
+    debug.event(DIAG_EVENT_WIFI_STA_CONNECT, (uint32_t)WiFi.status());
+    return true;
+  }
+
+  WiFi.disconnect(false, false);
+  _staConnected = false;
+  debug.event(DIAG_EVENT_WIFI_STA_DISCONNECT, (uint32_t)WiFi.status());
+  return false;
+}
+
 void WebServerManager::checkAutoUpdate() {
-  if (WiFi.status() != WL_CONNECTED) return;
+  if (_wifiSsid.length() == 0) {
+    return;
+  }
+
+  debug.setStage(DIAG_STAGE_OTA);
+
+  // Do not disturb a user who is currently using the web UI.
+  if (_apActive && WiFi.softAPgetStationNum() > 0) {
+    return;
+  }
+
+  // Never update a running motorcycle. A firmware update reboots the MCU and
+  // drops the ignition relay, so only do this when the ignition is OFF, no
+  // phone is connected and the board has been running for a while.
+  if (_relay.isOn() || _bleLock.isConnected()) {
+    Serial.println("Auto-update skipped: ignition is ON or BLE client connected.");
+    return;
+  }
+  if (millis() < AUTO_OTA_MIN_UPTIME_MS) {
+    return;
+  }
+  if (!ensureStaConnected(15)) {
+    Serial.println("Auto-update skipped: WiFi STA connection failed.");
+    return;
+  }
+
   Serial.println("Checking GitHub for firmware updates...");
 
   WiFiClientSecure client;
   client.setInsecure();
+  client.setTimeout(5);
   HTTPClient http;
+  http.setTimeout(8000);
 
   if (http.begin(client, VERSION_CHECK_URL)) {
+    esp_task_wdt_reset();
     int httpCode = http.GET();
+    esp_task_wdt_reset();
     if (httpCode == HTTP_CODE_OK) {
       String payload = http.getString();
       payload.trim();
@@ -252,6 +436,7 @@ void WebServerManager::checkAutoUpdate() {
 
       if (remoteVer > FIRMWARE_VERSION_NUM) {
         Serial.println("New version detected on GitHub! Starting auto-update...");
+        debug.event(DIAG_EVENT_OTA_AVAILABLE, (uint32_t)remoteVer);
         _display.showOTAMessage("NEW VERSION v-" + String(remoteVer) + "!");
         delay(2000);
         handleCloudUpdate();
@@ -260,56 +445,74 @@ void WebServerManager::checkAutoUpdate() {
       }
     } else {
       Serial.printf("Version check HTTP error: %d\n", httpCode);
+      debug.event(DIAG_EVENT_OTA_CHECK, (uint32_t)httpCode);
     }
     http.end();
   } else {
     Serial.println("Unable to connect to version check URL.");
+    debug.event(DIAG_EVENT_OTA_CHECK, 0xFFFFFFFF);
   }
+
+  // Do not leave a background STA connection running after the OTA check.
+  // Tearing down an active STA link while BLE is connected is a known ESP32
+  // coexistence crash, so keep the link if the bike is running.
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!_bleLock.isConnected() && !_relay.isOn()) {
+      WiFi.disconnect(false, false);
+      _staConnected = false;
+      debug.event(DIAG_EVENT_WIFI_STA_DISCONNECT, (uint32_t)WiFi.status());
+    }
+  }
+  esp_task_wdt_reset();
 }
 
 void WebServerManager::handleCloudUpdate() {
+  if (_relay.isOn()) {
+    Serial.println("Cloud update refused: ignition relay is ON.");
+    _display.showOTAMessage("IGNITION ON!");
+    delay(2000);
+    debug.event(DIAG_EVENT_OTA_SKIP, 4);
+    return;
+  }
+
   Serial.println("Starting HTTP Cloud Update...");
   _display.showOTAMessage("Connecting WiFi...");
+  debug.setStage(DIAG_STAGE_OTA);
+  debug.event(DIAG_EVENT_OTA_START, 0);
 
   // 1. Connect to WiFi without stopping BLE so relay stays active
   Serial.print("Connecting to Home WiFi: ");
   Serial.println(_wifiSsid);
 
-  if (WiFi.status() != WL_CONNECTED) {
-    WiFi.disconnect();
-    WiFi.mode(WIFI_AP_STA); // Keep AP active, but act as client too
-    WiFi.begin(_wifiSsid.c_str(), _wifiPass.c_str());
-
-    int retries = 0;
-    while (WiFi.status() != WL_CONNECTED && retries < 20) {
-      delay(1000);
-      Serial.print(".");
-      retries++;
-    }
-  }
-
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!ensureStaConnected(20)) {
     Serial.println("\nFailed to connect to WiFi. Reverting to AP mode.");
     _display.showOTAMessage("WiFi Fail!");
+    debug.event(DIAG_EVENT_OTA_FAIL, 1);
     delay(2000);
-    WiFi.mode(WIFI_AP);
     return;
   }
 
   Serial.println("\nWiFi Connected! Downloading update from URL...");
   Serial.println(_firmwareUrl);
   _display.showOTAProgress(0);
+  _otaLastLoggedPercent = -1;
 
   // 2. Launch secure HTTPS client for GitHub (bypassing SSL verification for convenience)
   WiFiClientSecure client;
   client.setInsecure();
+  client.setTimeout(15);
 
   // 3. Trigger HTTP Update with progress on OLED display
   httpUpdate.rebootOnUpdate(true);
   httpUpdate.onProgress([this](int cur, int total) {
+    esp_task_wdt_reset();
     int percent = (cur * 100) / total;
     _display.showOTAProgress(percent);
     Serial.printf("Update progress: %d%%\n", percent);
+    if (percent == 100 || percent >= _otaLastLoggedPercent + 10) {
+      _otaLastLoggedPercent = percent;
+      debug.event(DIAG_EVENT_OTA_PROGRESS, (uint32_t)percent);
+    }
   });
 
   t_httpUpdate_return ret = httpUpdate.update(client, _firmwareUrl);
@@ -318,7 +521,15 @@ void WebServerManager::handleCloudUpdate() {
     Serial.printf("HTTP Update failed (%d): %s\n", httpUpdate.getLastError(),
                   httpUpdate.getLastErrorString().c_str());
     _display.showOTAMessage("Update Failed!");
+    debug.event(DIAG_EVENT_OTA_FAIL, (uint32_t)httpUpdate.getLastError());
     delay(3000);
-    WiFi.mode(WIFI_AP);
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!_bleLock.isConnected() && !_relay.isOn()) {
+      WiFi.disconnect(false, false);
+      _staConnected = false;
+      debug.event(DIAG_EVENT_WIFI_STA_DISCONNECT, (uint32_t)WiFi.status());
+    }
   }
 }

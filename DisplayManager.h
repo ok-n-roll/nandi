@@ -15,6 +15,9 @@ public:
     void setPower(bool on);
     void showOTAProgress(int percent);
     void showOTAMessage(const String &msg);
+    void showBootInfo(const String &title, const String &line1,
+                      const String &line2, const String &line3,
+                      const String &line4);
 
 private:
     Adafruit_SSD1306 _display;

@@ -1,5 +1,6 @@
 #include "RelayController.h"
 
+#include "DebugManager.h"
 #include "Logger.h"
 
 RelayController::RelayController(int pin, int activeLevel)
@@ -18,6 +19,7 @@ void RelayController::set(bool on) {
 
   _isOn = on;
   digitalWrite(_pin, on ? _activeLevel : !_activeLevel);
+  debug.setRelay(on);
   logLine(String("Relay ") + (on ? "ON" : "OFF"));
 }
 

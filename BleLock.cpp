@@ -1,5 +1,6 @@
 #include "BleLock.h"
 #include "Config.h"
+#include "DebugManager.h"
 #include "Logger.h"
 #include <string.h>
 #include <esp_bt_main.h>
@@ -56,6 +57,7 @@ public:
     _lock._ownerAuthenticated = false;
     _lock._waitingForUnknownAuth = false;
     _lock._waitingForFirstOwnerAuth = false;
+    debug.event(DIAG_EVENT_BLE_CONNECT, _lock._activeConnId);
     if (!_lock._relayOffGraceActive) {
       _lock._relay.set(false);
     }
@@ -106,8 +108,10 @@ public:
     _lock._waitingForUnknownAuth = false;
     _lock._waitingForFirstOwnerAuth = false;
     _lock._activeConnId = 0xFFFF;
+    debug.event(DIAG_EVENT_BLE_DISCONNECT, keepRelayOnTemporarily ? 1 : 0);
     if (keepRelayOnTemporarily) {
       _lock._relayOffGraceActive = true;
+      _lock._relayGraceKeepLogged = false;
       _lock._relayOffAtMs = millis() + RELAY_OFF_GRACE_MS;
       logLine("BLE disconnected. Relay stays ON for " + String(RELAY_OFF_GRACE_MS / 1000) + " seconds.");
     } else {
@@ -144,6 +148,7 @@ public:
 
     if (!auth.success) {
       logLine("BLE authentication failed: " + peerAddress);
+      debug.event(DIAG_EVENT_BLE_AUTH_FAIL, auth.fail_reason);
       _lock._ownerAuthenticated = false;
       _lock._waitingForUnknownAuth = false;
       _lock._waitingForFirstOwnerAuth = false;
@@ -154,6 +159,7 @@ public:
     }
 
     logLine("BLE authenticated: " + peerAddress);
+    debug.event(DIAG_EVENT_BLE_AUTH_OK, auth.auth_mode);
 
     if (!_lock._ownerIsSet) {
       if (!_lock.saveOwnerFromBondedPeer(auth.bd_addr, peerAddress, "first owner auth")) {
@@ -255,6 +261,7 @@ void BleLock::loop() {
   if (_restartAdvertising) {
     _restartAdvertising = false;
     delay(100);
+    debug.event(DIAG_EVENT_BLE_ADVERTISING, 0);
     startAdvertising();
   }
 
@@ -265,14 +272,49 @@ void BleLock::loop() {
   }
 
   if (_relayOffGraceActive && millis() >= _relayOffAtMs) {
-    _relayOffGraceActive = false;
-    _relay.set(false);
-    logLine("Relay OFF after BLE disconnect grace timeout.");
+    if (_moving) {
+      _relayOffAtMs = millis() + RELAY_OFF_GRACE_MS;
+      if (!_relayGraceKeepLogged) {
+        _relayGraceKeepLogged = true;
+        debug.event(DIAG_EVENT_RELAY_GRACE, 1);
+      }
+      logLine("BLE link lost, but bike is moving. Keeping relay ON for another " +
+              String(RELAY_OFF_GRACE_MS / 1000) + " seconds.");
+    } else {
+      _relayOffGraceActive = false;
+      _relayGraceKeepLogged = false;
+      _relay.set(false);
+      debug.event(DIAG_EVENT_RELAY_GRACE, 0);
+      logLine("Relay OFF after BLE disconnect grace timeout.");
+    }
   }
 
   if (!_ownerAuthenticated && !_relayOffGraceActive) {
     _relay.set(false);
   }
+}
+
+void BleLock::enableRecoveryGrace(const char *reason) {
+  if (!_ownerIsSet) {
+    logLine(String("Relay recovery skipped: no owner saved (") + reason + ")");
+    _relay.set(false);
+    return;
+  }
+
+  _ownerAuthenticated = false;
+  _relayOffGraceActive = true;
+  _relayGraceKeepLogged = false;
+  _relayOffAtMs = millis() + RELAY_RECOVERY_GRACE_MS;
+  _relay.set(true);
+  debug.event(DIAG_EVENT_RELAY_RESTORE,
+              (uint32_t)debug.resetReason());
+  logLine(String("Relay restored after ") + reason +
+          ". Waiting for owner BLE reconnect for " +
+          String(RELAY_RECOVERY_GRACE_MS / 1000) + " seconds.");
+}
+
+void BleLock::setMoving(bool moving) {
+  _moving = moving;
 }
 
 void BleLock::setupBle() {
@@ -352,6 +394,7 @@ void BleLock::clearOwnerAndBonds() {
   _ownerAuthenticated = false;
   _relayOffGraceActive = false;
   _relay.set(false);
+  debug.event(DIAG_EVENT_OWNER_CLEAR, 0);
 
   int count = esp_ble_get_bond_device_num();
   if (count <= 0) {

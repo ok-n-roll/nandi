@@ -196,3 +196,26 @@ void DisplayManager::showOTAMessage(const String &msg) {
   _display.println(msg);
   _display.display();
 }
+
+void DisplayManager::showBootInfo(const String &title, const String &line1,
+                                  const String &line2, const String &line3,
+                                  const String &line4) {
+  if (!_initialized) return;
+  _isPoweredOn = true;
+  _display.ssd1306_command(SSD1306_DISPLAYON);
+  _display.clearDisplay();
+  _display.setTextColor(WHITE);
+  _display.setTextSize(1);
+
+  _display.setCursor(0, 0);
+  _display.println(title);
+  _display.setCursor(0, 12);
+  _display.println(line1);
+  _display.setCursor(0, 24);
+  _display.println(line2);
+  _display.setCursor(0, 36);
+  _display.println(line3);
+  _display.setCursor(0, 48);
+  _display.println(line4);
+  _display.display();
+}

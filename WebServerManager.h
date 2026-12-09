@@ -19,7 +19,7 @@ public:
 private:
   void handleCloudUpdate();
   void checkAutoUpdate();
-  void connectWifiSTA();
+  bool ensureStaConnected(uint16_t timeoutSeconds);
 
   RelayController &_relay;
   BleLock &_bleLock;
@@ -30,10 +30,12 @@ private:
 
   bool _triggerCloudUpdate = false;
   bool _wifiActive = true;
+  bool _apActive = true;
   bool _staConnected = false;
   unsigned long _wifiOnTime = 0;
   unsigned long _lastActivityMs = 0;
   unsigned long _lastAutoCheckMs = 0;
+  int _otaLastLoggedPercent = -1;
   String _wifiSsid;
   String _wifiPass;
   String _firmwareUrl;
