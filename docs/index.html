@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d1117">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" href="./icon.svg" type="image/svg+xml">
+<title>Nandi BLE</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel2: #1f2630;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #2f81f7;
+    --green: #3fb950;
+    --red: #f85149;
+    --amber: #d29922;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: env(safe-area-inset-top) 12px env(safe-area-inset-bottom);
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16px 4px 8px;
+  }
+  header h1 { font-size: 20px; margin: 0; letter-spacing: .5px; }
+  .dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--red); display: inline-block; margin-right: 6px;
+  }
+  .dot.on { background: var(--green); box-shadow: 0 0 10px var(--green); }
+  .muted { color: var(--muted); font-size: 12px; }
+  .card {
+    background: var(--panel);
+    border: 1px solid #30363d;
+    border-radius: 14px;
+    padding: 14px;
+    margin: 10px 0;
+  }
+  .speed { display: flex; align-items: baseline; gap: 8px; }
+  .speed b { font-size: 56px; line-height: 1; font-variant-numeric: tabular-nums; }
+  .speed span { color: var(--muted); font-size: 14px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .metric .k { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+  .metric .v { font-size: 18px; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .row { display: flex; align-items: center; justify-content: space-between; padding: 6px 0; }
+  .badge {
+    font-size: 11px; padding: 3px 8px; border-radius: 999px;
+    background: var(--panel2); color: var(--muted);
+  }
+  .badge.ok { background: rgba(63,185,80,.15); color: var(--green); }
+  .badge.bad { background: rgba(248,81,73,.15); color: var(--red); }
+  button {
+    font: inherit; color: var(--text);
+    background: var(--panel2);
+    border: 1px solid #30363d;
+    border-radius: 10px;
+    padding: 11px 12px;
+    cursor: pointer;
+    width: 100%;
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); font-weight: 600; }
+  button.danger { color: var(--red); }
+  button:active { transform: scale(.98); }
+  button:disabled { opacity: .45; }
+  .btns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .btns .wide { grid-column: 1 / -1; }
+  input {
+    width: 100%; font: inherit; color: var(--text);
+    background: var(--panel2); border: 1px solid #30363d;
+    border-radius: 10px; padding: 11px 12px; margin: 4px 0;
+  }
+  h2 { font-size: 14px; margin: 0 0 10px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .07em; }
+  pre {
+    white-space: pre-wrap; word-break: break-word; font-size: 12px;
+    background: #0b0f14; border: 1px solid #30363d; border-radius: 10px;
+    padding: 10px; max-height: 45vh; overflow: auto; margin: 0;
+  }
+  .hidden { display: none; }
+  .toast {
+    position: fixed; left: 50%; bottom: calc(20px + env(safe-area-inset-bottom));
+    transform: translateX(-50%);
+    background: #21262d; border: 1px solid #30363d; color: var(--text);
+    padding: 10px 16px; border-radius: 10px; font-size: 13px;
+    max-width: calc(100vw - 32px); opacity: 0; transition: opacity .2s;
+    pointer-events: none; z-index: 10;
+  }
+  .toast.show { opacity: 1; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Nandi <span class="muted">BLE</span></h1>
+  <div class="muted"><span id="connDot" class="dot"></span><span id="connText">нет связи</span></div>
+</header>
+
+<div class="card">
+  <button id="connectBtn" class="primary">Подключиться по Bluetooth</button>
+  <div class="muted" style="margin-top:8px">
+    На iPhone откройте эту страницу в <b>Bluefy</b>. Safari не поддерживает Web Bluetooth.
+    Данные идут только пока страница открыта.
+  </div>
+</div>
+
+<div id="live" class="hidden">
+  <div class="card">
+    <div class="speed"><b id="speed">0</b><span>км/ч</span></div>
+    <div class="row" style="margin-top:8px">
+      <span class="muted">GPS <span id="gpsFix" class="badge">—</span></span>
+      <span class="muted">Зажигание <span id="relayBadge" class="badge">—</span></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="grid">
+      <div class="metric"><div class="k">Суточный</div><div class="v"><span id="odoDay">0</span> км</div></div>
+      <div class="metric"><div class="k">Общий</div><div class="v"><span id="odoTotal">0</span> км</div></div>
+      <div class="metric"><div class="k">До сервиса</div><div class="v"><span id="odoService">0</span> км</div></div>
+      <div class="metric"><div class="k">Температура</div><div class="v"><span id="temp">—</span> °C</div></div>
+      <div class="metric"><div class="k">Влажность</div><div class="v"><span id="hum">—</span> %</div></div>
+      <div class="metric"><div class="k">Прошивка</div><div class="v" id="version">—</div></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Диагностика</h2>
+    <div class="grid">
+      <div class="metric"><div class="k">Uptime</div><div class="v" id="uptime">—</div></div>
+      <div class="metric"><div class="k">Heap</div><div class="v" id="heap">—</div></div>
+      <div class="metric"><div class="k">Мин. heap</div><div class="v" id="minheap">—</div></div>
+      <div class="metric"><div class="k">Макс. пауза</div><div class="v" id="gap">—</div></div>
+    </div>
+    <div class="row"><span class="muted">Причина рестарта</span><span id="resetReason" class="badge">—</span></div>
+    <div class="row"><span class="muted">Wi-Fi AP / STA</span><span id="wifiState" class="badge">—</span></div>
+    <div class="row"><span class="muted">OTA</span><span id="otaState" class="badge">—</span></div>
+  </div>
+
+  <div class="card">
+    <h2>Обслуживание</h2>
+    <div class="btns">
+      <button id="btnStatus">Обновить статус</button>
+      <button id="btnDiag">Полная диагностика</button>
+      <button id="btnDaily">Сброс суточного</button>
+      <button id="btnService">Сброс сервисного</button>
+      <button id="btnServiceMode">Сервисный режим Wi-Fi</button>
+      <button id="btnOta">Проверить обновление</button>
+      <button id="btnClearOwner" class="danger wide">Сбросить владельца</button>
+      <button id="btnReboot" class="danger wide">Перезагрузить</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Wi-Fi для обновлений</h2>
+    <input id="ssid" placeholder="SSID" autocomplete="off">
+    <input id="pass" type="password" placeholder="Пароль" autocomplete="off">
+    <div class="btns" style="margin-top:6px">
+      <button id="btnSaveWifi" class="wide">Сохранить сеть</button>
+    </div>
+    <div class="muted" style="margin-top:8px">
+      Wi-Fi включается только при выключенном зажигании и только на время обновления.
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Журнал</h2>
+    <pre id="log">Ожидание данных…</pre>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const SERVICE_UUID = 0xffe0;
+const TELEMETRY_UUID = 0xffe1;
+const COMMAND_UUID = 0xffe2;
+const RESPONSE_UUID = 0xffe3;
+const CHUNK = 17;
+const MSG_TELEMETRY = 0x01;
+const MSG_RESPONSE = 0x02;
+const MSG_LOG = 0x03;
+const MSG_COMMAND = 0x10;
+
+let device = null;
+let commandChar = null;
+let telemetryChar = null;
+let responseChar = null;
+const rx = { telemetry: null, response: null };
+let toastTimer = 0;
+
+const $ = (id) => document.getElementById(id);
+
+function toast(text) {
+  const el = $("toast");
+  el.textContent = text;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+function log(text) {
+  const el = $("log");
+  if (el.textContent === "Ожидание данных…") el.textContent = "";
+  el.textContent += text + "\n";
+  el.scrollTop = el.scrollHeight;
+}
+
+function setBadge(id, text, cls) {
+  const el = $(id);
+  el.textContent = text;
+  el.className = "badge" + (cls ? " " + cls : "");
+}
+
+function setConnected(connected, name) {
+  $("connDot").classList.toggle("on", connected);
+  $("connText").textContent = connected ? (name || "подключено") : "нет связи";
+  $("connectBtn").textContent = connected ? "Отключиться" : "Подключиться по Bluetooth";
+  $("live").classList.toggle("hidden", !connected);
+}
+
+async function connect() {
+  if (!navigator.bluetooth) {
+    toast("Web Bluetooth не поддерживается. Откройте в Bluefy.");
+    return;
+  }
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [SERVICE_UUID] }],
+      optionalServices: [SERVICE_UUID]
+    });
+    device.addEventListener("gattserverdisconnected", onDisconnected);
+    await openGatt();
+  } catch (e) {
+    if (e && e.name !== "NotFoundError") toast("Ошибка: " + e.message);
+  }
+}
+
+async function openGatt() {
+  const server = await device.gatt.connect();
+  const service = await server.getPrimaryService(SERVICE_UUID);
+  telemetryChar = await service.getCharacteristic(TELEMETRY_UUID);
+  commandChar = await service.getCharacteristic(COMMAND_UUID);
+  responseChar = await service.getCharacteristic(RESPONSE_UUID);
+
+  await telemetryChar.startNotifications();
+  await responseChar.startNotifications();
+  telemetryChar.addEventListener("characteristicvaluechanged", onTelemetry);
+  responseChar.addEventListener("characteristicvaluechanged", onResponse);
+
+  setConnected(true, device.name || "Nandi");
+  log("Подключено: " + (device.name || "Nandi"));
+  toast("Подключено");
+  setTimeout(() => send("status").catch(() => {}), 600);
+}
+
+function onDisconnected() {
+  setConnected(false);
+  log("Соединение потеряно.");
+}
+
+async function disconnect() {
+  try { if (device && device.gatt.connected) device.gatt.disconnect(); } catch (e) {}
+  device = null;
+  commandChar = telemetryChar = responseChar = null;
+  setConnected(false);
+}
+
+function assemble(kind, view) {
+  const data = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  if (data.length < 4) return null;
+  const type = data[0], index = data[1], total = data[2];
+  const payload = data.subarray(3);
+  if (index === 0) rx[kind] = { type, parts: [], total };
+  const buf = rx[kind];
+  if (!buf || index !== buf.parts.length || total !== buf.total) {
+    rx[kind] = null;
+    return null;
+  }
+  buf.parts.push(payload);
+  if (buf.parts.length < total) return null;
+  const size = buf.parts.reduce((n, p) => n + p.length, 0);
+  const all = new Uint8Array(size);
+  let offset = 0;
+  for (const p of buf.parts) { all.set(p, offset); offset += p.length; }
+  rx[kind] = null;
+  return { type, text: new TextDecoder().decode(all) };
+}
+
+function onTelemetry(event) {
+  const message = assemble("telemetry", event.target.value);
+  if (message && message.type === MSG_TELEMETRY) render(message.text);
+}
+
+function onResponse(event) {
+  const message = assemble("response", event.target.value);
+  if (!message) return;
+  if (message.type === MSG_TELEMETRY) {
+    render(message.text);
+    return;
+  }
+  showResponse(message.text);
+}
+
+function showResponse(text) {
+  if (text.startsWith("{")) {
+    render(text);
+    return;
+  }
+  log(text);
+  if (text.startsWith("err")) toast(text);
+  else toast(text.length > 90 ? text.slice(0, 90) + "…" : text);
+  if (text.includes("\n")) {
+    $("log").textContent = text;
+    $("log").scrollTop = 0;
+  }
+}
+
+function render(raw) {
+  let t;
+  try { t = JSON.parse(raw); } catch (e) { return; }
+
+  $("speed").textContent = Math.round(t.sp || 0);
+  $("odoDay").textContent = (t.day ?? 0).toFixed(1);
+  $("odoTotal").textContent = (t.odo ?? 0).toFixed(0);
+  $("odoService").textContent = (t.srv ?? 0).toFixed(0);
+  $("temp").textContent = t.dht ? Number(t.t).toFixed(1) : "—";
+  $("hum").textContent = t.dht ? Math.round(t.h) : "—";
+  $("version").textContent = t.v || "—";
+  $("uptime").textContent = formatUptime(t.up || 0);
+  $("heap").textContent = Math.round((t.heap || 0) / 1024) + "k";
+  $("minheap").textContent = Math.round((t.minheap || 0) / 1024) + "k";
+  $("gap").textContent = (t.gap || 0) + " ms";
+  setBadge("resetReason", t.rst || "—", "");
+  setBadge("gpsFix", t.fix ? "есть" : "нет", t.fix ? "ok" : "bad");
+  setBadge("relayBadge", t.relay ? "вкл" : "выкл", t.relay ? "ok" : "");
+  setBadge("wifiState", (t.ap ? "AP" : "") + (t.ap && t.sta ? " / " : "") + (t.sta ? "STA " + (t.ip || "") : ""), t.sta ? "ok" : "");
+  setBadge("otaState", t.ota >= 0 ? t.ota + "%" : "—", t.ota >= 0 ? "ok" : "");
+  if (!t.auth) {
+    $("connText").textContent = "связь есть, нет авторизации";
+  }
+}
+
+function formatUptime(seconds) {
+  if (seconds < 60) return seconds + " с";
+  const m = Math.floor(seconds / 60);
+  if (m < 60) return m + " мин";
+  const h = Math.floor(m / 60);
+  return h + " ч " + (m % 60) + " мин";
+}
+
+async function send(command) {
+  if (!commandChar) { toast("Сначала подключитесь"); return; }
+  const bytes = new TextEncoder().encode(command);
+  const total = Math.max(1, Math.ceil(bytes.length / CHUNK));
+  if (total > 8) { toast("Команда слишком длинная"); return; }
+  for (let i = 0; i < total; i++) {
+    const part = bytes.subarray(i * CHUNK, (i + 1) * CHUNK);
+    const frame = new Uint8Array(3 + part.length);
+    frame[0] = MSG_COMMAND;
+    frame[1] = i;
+    frame[2] = total;
+    frame.set(part, 3);
+    if (commandChar.writeValueWithResponse) {
+      await commandChar.writeValueWithResponse(frame);
+    } else {
+      await commandChar.writeValue(frame);
+    }
+  }
+}
+
+$("connectBtn").addEventListener("click", () => {
+  if (device && device.gatt.connected) disconnect();
+  else connect();
+});
+$("btnStatus").addEventListener("click", () => send("status").catch((e) => toast(e.message)));
+$("btnDiag").addEventListener("click", () => send("diag").catch((e) => toast(e.message)));
+$("btnDaily").addEventListener("click", () => {
+  if (confirm("Сбросить суточный пробег?")) send("reset_daily").catch((e) => toast(e.message));
+});
+$("btnService").addEventListener("click", () => {
+  if (confirm("Сбросить сервисный пробег?")) send("reset_service").catch((e) => toast(e.message));
+});
+$("btnServiceMode").addEventListener("click", () => send("service_mode").catch((e) => toast(e.message)));
+$("btnOta").addEventListener("click", () => send("ota_check").catch((e) => toast(e.message)));
+$("btnClearOwner").addEventListener("click", () => {
+  if (confirm("Отвязать владельца? Зажигание выключится, плата перезагрузится.")) {
+    send("clear_owner").catch((e) => toast(e.message));
+  }
+});
+$("btnReboot").addEventListener("click", () => {
+  if (confirm("Перезагрузить плату?")) send("reboot").catch((e) => toast(e.message));
+});
+$("btnSaveWifi").addEventListener("click", () => {
+  const ssid = $("ssid").value.trim();
+  const pass = $("pass").value;
+  if (!ssid) { toast("Введите SSID"); return; }
+  if (ssid.includes("|")) { toast("SSID не должен содержать |"); return; }
+  send("wifi " + ssid + "|" + pass).catch((e) => toast(e.message));
+});
+
+if (!navigator.bluetooth) {
+  $("connectBtn").disabled = true;
+  $("connectBtn").textContent = "Web Bluetooth недоступен";
+}
+</script>
+</body>
+</html>

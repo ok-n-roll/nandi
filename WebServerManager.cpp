@@ -14,6 +14,49 @@ WebServerManager::WebServerManager(RelayController &relay, BleLock &bleLock,
                                    GPSManager &gps, DHTManager &dht, DisplayManager &display)
     : _relay(relay), _bleLock(bleLock), _gps(gps), _dht(dht), _display(display), _server(80) {}
 
+bool WebServerManager::setWifiCredentials(const String &ssid, const String &pass) {
+  String cleanSsid = ssid;
+  cleanSsid.trim();
+  if (cleanSsid.length() == 0) {
+    return false;
+  }
+
+  _wifiSsid = cleanSsid;
+  _wifiPass = pass;
+
+  Preferences otaPrefs;
+  if (!otaPrefs.begin("ota-settings", false)) {
+    return false;
+  }
+  otaPrefs.putString("ssid", _wifiSsid);
+  otaPrefs.putString("pass", _wifiPass);
+  otaPrefs.end();
+  return true;
+}
+
+String WebServerManager::staIp() const {
+  if (WiFi.status() == WL_CONNECTED) {
+    return WiFi.localIP().toString();
+  }
+  return String("");
+}
+
+void WebServerManager::startServiceMode(unsigned long durationMs) {
+  WiFi.mode(WIFI_AP_STA);
+  if (!_apActive) {
+    WiFi.softAP("Nandi", "oprst8090");
+    _apActive = true;
+    debug.event(DIAG_EVENT_WIFI_AP_ON, 2);
+  }
+  _wifiActive = true;
+  _lastActivityMs = millis();
+  _serviceModeUntil = millis() + durationMs;
+  Serial.println("Service mode enabled from BLE admin. AP stays up for " +
+                 String(durationMs / 60000UL) + " min.");
+}
+
+void WebServerManager::requestOtaCheck() { _triggerOtaCheck = true; }
+
 void WebServerManager::begin() {
   // Load saved OTA & WiFi settings
   Preferences otaPrefs;
@@ -331,8 +374,8 @@ void WebServerManager::loop() {
     if (WiFi.softAPgetStationNum() > 0) {
       _lastActivityMs = millis();
     } else if (_apActive && millis() - _lastActivityMs > WIFI_AP_TIMEOUT_MS &&
-               !_triggerCloudUpdate && !_relay.isOn() &&
-               !_bleLock.isConnected()) {
+               millis() >= _serviceModeUntil && !_triggerCloudUpdate &&
+               !_relay.isOn() && !_bleLock.isConnected()) {
       Serial.println("WiFi AP timeout reached (3 min). Stopping SoftAP only; "
                      "Wi-Fi driver stays alive so BLE is not disturbed.");
       // Do NOT call WiFi.mode(WIFI_OFF) here. On ESP32, tearing down the
@@ -354,6 +397,11 @@ void WebServerManager::loop() {
   if (_triggerCloudUpdate) {
     _triggerCloudUpdate = false;
     handleCloudUpdate();
+  }
+
+  if (_triggerOtaCheck) {
+    _triggerOtaCheck = false;
+    checkAutoUpdate(true);
   }
 }
 
@@ -389,30 +437,35 @@ bool WebServerManager::ensureStaConnected(uint16_t timeoutSeconds) {
   return false;
 }
 
-void WebServerManager::checkAutoUpdate() {
+void WebServerManager::checkAutoUpdate(bool manual) {
   if (_wifiSsid.length() == 0) {
+    Serial.println("OTA skipped: Wi-Fi credentials are not configured.");
     return;
   }
 
   debug.setStage(DIAG_STAGE_OTA);
 
-  // Do not disturb a user who is currently using the web UI.
-  if (_apActive && WiFi.softAPgetStationNum() > 0) {
+  // Do not disturb a user who is currently using the web UI (automatic checks
+  // only; a manual check started from the BLE admin is explicit).
+  if (!manual && _apActive && WiFi.softAPgetStationNum() > 0) {
     return;
   }
 
   // Never update a running motorcycle. A firmware update reboots the MCU and
-  // drops the ignition relay, so only do this when the ignition is OFF, no
-  // phone is connected and the board has been running for a while.
-  if (_relay.isOn() || _bleLock.isConnected()) {
-    Serial.println("Auto-update skipped: ignition is ON or BLE client connected.");
+  // drops the ignition relay, so only do this when the ignition is OFF.
+  if (_relay.isOn()) {
+    Serial.println("OTA skipped: ignition relay is ON.");
     return;
   }
-  if (millis() < AUTO_OTA_MIN_UPTIME_MS) {
+  if (!manual && _bleLock.isConnected()) {
+    Serial.println("Auto-update skipped: BLE client connected.");
     return;
   }
-  if (!ensureStaConnected(15)) {
-    Serial.println("Auto-update skipped: WiFi STA connection failed.");
+  if (!manual && millis() < AUTO_OTA_MIN_UPTIME_MS) {
+    return;
+  }
+  if (!ensureStaConnected(manual ? 20 : 15)) {
+    Serial.println("OTA skipped: WiFi STA connection failed.");
     return;
   }
 
@@ -423,6 +476,9 @@ void WebServerManager::checkAutoUpdate() {
   client.setTimeout(5);
   HTTPClient http;
   http.setTimeout(8000);
+
+  _otaInProgress = true;
+  _otaPercent = 0;
 
   if (http.begin(client, VERSION_CHECK_URL)) {
     esp_task_wdt_reset();
@@ -463,6 +519,8 @@ void WebServerManager::checkAutoUpdate() {
       debug.event(DIAG_EVENT_WIFI_STA_DISCONNECT, (uint32_t)WiFi.status());
     }
   }
+  _otaInProgress = false;
+  _otaPercent = -1;
   esp_task_wdt_reset();
 }
 

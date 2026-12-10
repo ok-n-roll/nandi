@@ -1,6 +1,7 @@
 #include <Arduino.h>
 
 #include "BleLock.h"
+#include "BleAdminService.h"
 #include "Config.h"
 #include "DebugManager.h"
 #include "RelayController.h"
@@ -18,6 +19,7 @@ BleLock bleLock(BLE_DEVICE_NAME, CLEAR_OWNER_PIN, OWNER_RESET_VERSION, relay);
 GPSManager gps(GPS_RX_PIN, GPS_TX_PIN);
 DHTManager dht(DHT_PIN);
 WebServerManager webServerManager(relay, bleLock, gps, dht, display);
+BleAdminService bleAdmin(gps, dht, relay, bleLock, webServerManager);
 
 unsigned long lastDisplayUpdate = 0;
 
@@ -91,6 +93,7 @@ void setup() {
 
   debug.setStage(DIAG_STAGE_SETUP_BLE);
   bleLock.begin();
+  bleAdmin.begin(bleLock.server());
   if (restoreRelay) {
     bleLock.enableRecoveryGrace("unexpected reset");
   }
@@ -117,6 +120,7 @@ void loop() {
 
   debug.setStage(DIAG_STAGE_LOOP_BLE);
   bleLock.loop();
+  bleAdmin.loop();
 
   debug.setStage(DIAG_STAGE_LOOP_GPS);
   gps.loop();

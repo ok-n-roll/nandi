@@ -16,9 +16,20 @@ public:
   void begin();
   void loop();
 
+  // Used by the BLE administration service.
+  bool setWifiCredentials(const String &ssid, const String &pass);
+  String wifiSsid() const { return _wifiSsid; }
+  bool isApActive() const { return _apActive; }
+  bool isStaConnected() const { return _staConnected; }
+  String staIp() const;
+  bool isOtaInProgress() const { return _otaInProgress; }
+  int otaProgress() const { return _otaPercent; }
+  void startServiceMode(unsigned long durationMs);
+  void requestOtaCheck();
+
 private:
   void handleCloudUpdate();
-  void checkAutoUpdate();
+  void checkAutoUpdate(bool manual = false);
   bool ensureStaConnected(uint16_t timeoutSeconds);
 
   RelayController &_relay;
@@ -29,12 +40,16 @@ private:
   WebServer _server;
 
   bool _triggerCloudUpdate = false;
+  bool _triggerOtaCheck = false;
   bool _wifiActive = true;
   bool _apActive = true;
   bool _staConnected = false;
+  bool _otaInProgress = false;
+  int _otaPercent = -1;
   unsigned long _wifiOnTime = 0;
   unsigned long _lastActivityMs = 0;
   unsigned long _lastAutoCheckMs = 0;
+  unsigned long _serviceModeUntil = 0;
   int _otaLastLoggedPercent = -1;
   String _wifiSsid;
   String _wifiPass;

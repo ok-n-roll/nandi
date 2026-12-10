@@ -50,79 +50,97 @@ public:
   explicit RelayServerCallbacks(BleLock &lock) : _lock(lock) {}
 
   void onConnect(BLEServer *server, esp_ble_gatts_cb_param_t *param) override {
-    _lock._activeConnId = param->connect.conn_id;
-    memcpy(_lock._activePeerBdAddr, param->connect.remote_bda, sizeof(esp_bd_addr_t));
-    _lock._activePeerAddress = BleLock::addressToString(param->connect.remote_bda);
-    _lock._bleConnected = true;
-    _lock._ownerAuthenticated = false;
-    _lock._waitingForUnknownAuth = false;
-    _lock._waitingForFirstOwnerAuth = false;
-    debug.event(DIAG_EVENT_BLE_CONNECT, _lock._activeConnId);
-    if (!_lock._relayOffGraceActive) {
-      _lock._relay.set(false);
+    BleLock::BleConn *conn =
+        _lock.addConn(param->connect.conn_id, param->connect.remote_bda);
+    if (conn == nullptr) {
+      logLine("Rejecting BLE connection: connection table is full");
+      server->disconnect(param->connect.conn_id);
+      return;
     }
 
-    String peerAddress = _lock._activePeerAddress;
-    String peerIrk = _lock.findPeerIrk(param->connect.remote_bda);
-    logLine("BLE connected. connId=" + String(_lock._activeConnId) +
+    const String peerAddress =
+        BleLock::addressToString(param->connect.remote_bda);
+    const String peerIrk = _lock.findPeerIrk(param->connect.remote_bda);
+    conn->firstOwner = !_lock._ownerIsSet;
+    conn->waitingAuth = true;
+    conn->authStartedMs = millis();
+
+    debug.event(DIAG_EVENT_BLE_CONNECT, param->connect.conn_id);
+    logLine("BLE connected. connId=" + String(param->connect.conn_id) +
             ", peer=" + peerAddress +
             ", peerIrk=" + (peerIrk.length() > 0 ? "yes" : "no") +
             ", ownerSet=" + (_lock._ownerIsSet ? "yes" : "no") +
             ", ownerIrk=" + (_lock._ownerIrkIsSet ? "yes" : "no"));
     _lock.dumpBondList("onConnect");
 
-    if (server->getConnectedCount() > 1) {
-      logLine("Rejecting BLE connection: another connection is already active");
-      _lock._disconnectPending = true;
-      return;
+    bool knownOwner = false;
+    if (_lock._ownerIsSet) {
+      _lock.learnOwnerFromSingleBond("before owner check");
+      knownOwner = _lock.isOwnerIdentity(peerAddress, peerIrk);
+      if (knownOwner && !_lock._ownerIrkIsSet && peerIrk.length() > 0) {
+        _lock.saveOwnerIdentity(_lock._ownerAddress, peerIrk);
+      }
+    }
+
+    _lock.refreshConnectionState();
+
+    // Keep advertising after the first link. The phone needs one connection
+    // for the HID ignition key and a second one for the Web Bluetooth admin
+    // page; the ESP32 is configured for three concurrent BLE links.
+    if (server->getConnectedCount() < BleLock::MAX_BLE_CONNS) {
+      _lock._restartAdvertising = true;
+    }
+
+    if (!_lock._ownerAuthenticated && !_lock._relayOffGraceActive) {
+      _lock._relay.set(false);
     }
 
     if (!_lock._ownerIsSet) {
-      _lock._waitingForFirstOwnerAuth = true;
-      _lock._firstOwnerAuthStartedMs = millis();
-      logLine("No owner saved. Waiting for iPhone pairing/authentication before enabling relay.");
-      return;
+      logLine("No owner saved. Waiting for iPhone pairing/authentication "
+              "before enabling relay.");
+    } else if (knownOwner) {
+      logLine("Known owner connected. Waiting for authentication. "
+              "Admin links are allowed in addition to the HID link.");
+    } else {
+      logLine("Unknown BLE device connected. Relay stays OFF; waiting for "
+              "authentication before reject.");
     }
 
-    _lock.learnOwnerFromSingleBond("before owner check");
-
-    if (_lock.isOwnerIdentity(peerAddress, peerIrk)) {
-      if (!_lock._ownerIrkIsSet && peerIrk.length() > 0) {
-        _lock.saveOwnerIdentity(_lock._ownerAddress, peerIrk);
-      }
-      _lock._waitingForUnknownAuth = true;
-      _lock._unknownAuthStartedMs = millis();
-      logLine("Known owner connected. Waiting for authentication before relay ON.");
-      return;
+    // Ask the phone to encrypt this link. For a bonded owner this is silent
+    // and reuses the stored keys; it also lets the second (admin) link from
+    // the same phone prove that it belongs to the owner.
+    if (!_lock._ownerIsSet || knownOwner) {
+      esp_ble_set_encryption(param->connect.remote_bda, ESP_BLE_SEC_ENCRYPT);
     }
-
-    _lock._waitingForUnknownAuth = true;
-    _lock._unknownAuthStartedMs = millis();
-    logLine("Unknown BLE device connected. Relay stays OFF; waiting for authentication before reject.");
   }
 
   void onDisconnect(BLEServer *server, esp_ble_gatts_cb_param_t *param) override {
-    bool keepRelayOnTemporarily = _lock._ownerAuthenticated && _lock._relay.isOn();
-    _lock._bleConnected = false;
-    _lock._ownerAuthenticated = false;
-    _lock._waitingForUnknownAuth = false;
-    _lock._waitingForFirstOwnerAuth = false;
-    _lock._activeConnId = 0xFFFF;
+    const bool ownerBefore = _lock._ownerAuthenticated;
+    _lock.removeConn(param->disconnect.conn_id);
+    _lock.refreshConnectionState();
+
+    const bool lostOwner = ownerBefore && !_lock._ownerAuthenticated;
+    const bool keepRelayOnTemporarily = lostOwner && _lock._relay.isOn();
     debug.event(DIAG_EVENT_BLE_DISCONNECT, keepRelayOnTemporarily ? 1 : 0);
+
     if (keepRelayOnTemporarily) {
       _lock._relayOffGraceActive = true;
       _lock._relayGraceKeepLogged = false;
       _lock._relayOffAtMs = millis() + RELAY_OFF_GRACE_MS;
-      logLine("BLE disconnected. Relay stays ON for " + String(RELAY_OFF_GRACE_MS / 1000) + " seconds.");
-    } else {
-      _lock._relayOffGraceActive = false;
+      logLine("BLE owner link lost. Relay stays ON for " +
+              String(RELAY_OFF_GRACE_MS / 1000) + " seconds.");
+    } else if (!_lock._ownerAuthenticated && !_lock._relayOffGraceActive) {
       _lock._relay.set(false);
       logLine("BLE disconnected. Relay OFF.");
+    } else if (_lock._ownerAuthenticated) {
+      logLine("BLE link closed. Owner still connected on another link.");
     }
+
     _lock.learnOwnerFromSingleBond("onDisconnect");
     _lock.dumpBondList("onDisconnect");
-    _lock._activePeerAddress = "";
-    _lock._restartAdvertising = true;
+    if (!_lock._bleConnected) {
+      _lock._restartAdvertising = true;
+    }
   }
 };
 
@@ -137,8 +155,9 @@ public:
   bool onConfirmPIN(uint32_t pin) override { Serial.print("BLE confirm PIN: "); Serial.println(pin); return true; }
 
   void onAuthenticationComplete(esp_ble_auth_cmpl_t auth) override {
-    String peerAddress = BleLock::addressToString(auth.bd_addr);
-    String peerIrk = _lock.findPeerIrk(auth.bd_addr);
+    const String peerAddress = BleLock::addressToString(auth.bd_addr);
+    const String peerIrk = _lock.findPeerIrk(auth.bd_addr);
+    BleLock::BleConn *conn = _lock.findConn(auth.bd_addr);
     logLine("BLE auth complete. peer=" + peerAddress +
             ", success=" + (auth.success ? String("yes") : String("no")) +
             ", failReason=" + String((int)auth.fail_reason) +
@@ -146,45 +165,50 @@ public:
             ", peerIrk=" + (peerIrk.length() > 0 ? "yes" : "no"));
     _lock.dumpBondList("onAuthenticationComplete");
 
+    if (conn == nullptr) {
+      logLine("BLE auth event for a connection that is no longer active.");
+      return;
+    }
+
     if (!auth.success) {
       logLine("BLE authentication failed: " + peerAddress);
       debug.event(DIAG_EVENT_BLE_AUTH_FAIL, auth.fail_reason);
-      _lock._ownerAuthenticated = false;
-      _lock._waitingForUnknownAuth = false;
-      _lock._waitingForFirstOwnerAuth = false;
-      _lock._relayOffGraceActive = false;
-      _lock._relay.set(false);
-      _lock._disconnectPending = true;
+      conn->owner = false;
+      conn->waitingAuth = false;
+      conn->pendingDisconnect = true;
+      _lock.refreshConnectionState();
+      if (!_lock._ownerAuthenticated && !_lock._relayOffGraceActive) {
+        _lock._relay.set(false);
+      }
       return;
     }
 
     logLine("BLE authenticated: " + peerAddress);
     debug.event(DIAG_EVENT_BLE_AUTH_OK, auth.auth_mode);
 
+    bool becameOwner = false;
     if (!_lock._ownerIsSet) {
-      if (!_lock.saveOwnerFromBondedPeer(auth.bd_addr, peerAddress, "first owner auth")) {
+      if (!_lock.saveOwnerFromBondedPeer(auth.bd_addr, peerAddress,
+                                         "first owner auth")) {
         _lock.saveOwnerIdentity(peerAddress, peerIrk);
       }
-      _lock._ownerAuthenticated = true;
-      _lock._waitingForUnknownAuth = false;
-      _lock._waitingForFirstOwnerAuth = false;
-      _lock._relayOffGraceActive = false;
-      _lock._relay.set(true);
-      _lock.removeNonOwnerBonds();
-      logLine("First paired phone became owner. Relay ON.");
-      return;
-    }
-
-    _lock.learnOwnerFromSingleBond("auth complete");
-
-    if (_lock.isOwnerIdentity(peerAddress, peerIrk)) {
-      if (!_lock._ownerIrkIsSet && peerIrk.length() > 0) {
+      becameOwner = true;
+      logLine("First paired phone became owner.");
+    } else {
+      _lock.learnOwnerFromSingleBond("auth complete");
+      becameOwner = _lock.isOwnerIdentity(peerAddress, peerIrk);
+      if (becameOwner && !_lock._ownerIrkIsSet && peerIrk.length() > 0) {
         _lock.saveOwnerIdentity(_lock._ownerAddress, peerIrk);
       }
-      _lock._ownerAuthenticated = true;
-      _lock._waitingForUnknownAuth = false;
-      _lock._waitingForFirstOwnerAuth = false;
+    }
+
+    if (becameOwner) {
+      conn->owner = true;
+      conn->waitingAuth = false;
+      conn->pendingDisconnect = false;
+      _lock.refreshConnectionState();
       _lock._relayOffGraceActive = false;
+      _lock._relayGraceKeepLogged = false;
       _lock._relay.set(true);
       _lock.removeNonOwnerBonds();
       logLine("Owner authenticated. Relay ON.");
@@ -192,13 +216,14 @@ public:
     }
 
     logLine("Unauthorized BLE device rejected: " + peerAddress);
-    _lock._ownerAuthenticated = false;
-    _lock._waitingForUnknownAuth = false;
-    _lock._waitingForFirstOwnerAuth = false;
-    _lock._relayOffGraceActive = false;
-    _lock._relay.set(false);
+    conn->owner = false;
+    conn->waitingAuth = false;
+    conn->pendingDisconnect = true;
+    _lock.refreshConnectionState();
+    if (!_lock._ownerAuthenticated && !_lock._relayOffGraceActive) {
+      _lock._relay.set(false);
+    }
     _lock.removeBond(auth.bd_addr);
-    _lock._disconnectPending = true;
   }
 };
 
@@ -239,23 +264,33 @@ void BleLock::begin() {
 }
 
 void BleLock::loop() {
-  if (_disconnectPending && _bleServer != nullptr && _activeConnId != 0xFFFF) {
-    _disconnectPending = false;
-    logLine("Disconnecting BLE connId=" + String(_activeConnId) +
-            ", peer=" + _activePeerAddress);
-    _bleServer->disconnect(_activeConnId);
-  }
+  const unsigned long now = millis();
 
-  if (_waitingForUnknownAuth && millis() - _unknownAuthStartedMs > UNKNOWN_AUTH_TIMEOUT_MS) {
-    _waitingForUnknownAuth = false;
-    logLine("Unknown BLE peer auth timeout. Rejecting peer=" + _activePeerAddress);
-    _disconnectPending = true;
-  }
+  for (int i = 0; i < MAX_BLE_CONNS; i++) {
+    BleConn &conn = _conns[i];
+    if (!conn.active) {
+      continue;
+    }
 
-  if (_waitingForFirstOwnerAuth && millis() - _firstOwnerAuthStartedMs > FIRST_OWNER_AUTH_TIMEOUT_MS) {
-    _waitingForFirstOwnerAuth = false;
-    logLine("First owner pairing timeout. Disconnecting peer=" + _activePeerAddress);
-    _disconnectPending = true;
+    if (conn.pendingDisconnect) {
+      logLine("Disconnecting BLE connId=" + String(conn.connId) +
+              ", peer=" + addressToString(conn.bda));
+      conn.pendingDisconnect = false;
+      if (_bleServer != nullptr) {
+        _bleServer->disconnect(conn.connId);
+      }
+      continue;
+    }
+
+    if (conn.waitingAuth &&
+        now - conn.authStartedMs >
+            (conn.firstOwner ? FIRST_OWNER_AUTH_TIMEOUT_MS
+                             : UNKNOWN_AUTH_TIMEOUT_MS)) {
+      conn.waitingAuth = false;
+      conn.pendingDisconnect = true;
+      logLine("BLE authentication timeout. Rejecting connId=" +
+              String(conn.connId) + ", peer=" + addressToString(conn.bda));
+    }
   }
 
   if (_restartAdvertising) {
@@ -302,6 +337,10 @@ void BleLock::enableRecoveryGrace(const char *reason) {
   }
 
   _ownerAuthenticated = false;
+  for (int i = 0; i < MAX_BLE_CONNS; i++) {
+    _conns[i].owner = false;
+  }
+  refreshConnectionState();
   _relayOffGraceActive = true;
   _relayGraceKeepLogged = false;
   _relayOffAtMs = millis() + RELAY_RECOVERY_GRACE_MS;
@@ -315,6 +354,95 @@ void BleLock::enableRecoveryGrace(const char *reason) {
 
 void BleLock::setMoving(bool moving) {
   _moving = moving;
+}
+
+BleLock::BleConn *BleLock::findConn(uint16_t connId) {
+  for (int i = 0; i < MAX_BLE_CONNS; i++) {
+    if (_conns[i].active && _conns[i].connId == connId) {
+      return &_conns[i];
+    }
+  }
+  return nullptr;
+}
+
+const BleLock::BleConn *BleLock::findConn(uint16_t connId) const {
+  for (int i = 0; i < MAX_BLE_CONNS; i++) {
+    if (_conns[i].active && _conns[i].connId == connId) {
+      return &_conns[i];
+    }
+  }
+  return nullptr;
+}
+
+BleLock::BleConn *BleLock::findConn(const uint8_t *bda) {
+  for (int i = 0; i < MAX_BLE_CONNS; i++) {
+    if (_conns[i].active && memcmp(_conns[i].bda, bda, 6) == 0) {
+      return &_conns[i];
+    }
+  }
+  return nullptr;
+}
+
+BleLock::BleConn *BleLock::addConn(uint16_t connId, const uint8_t *bda) {
+  BleConn *existing = findConn(connId);
+  if (existing != nullptr) {
+    memcpy(existing->bda, bda, 6);
+    return existing;
+  }
+
+  for (int i = 0; i < MAX_BLE_CONNS; i++) {
+    if (!_conns[i].active) {
+      _conns[i] = BleConn();
+      _conns[i].active = true;
+      _conns[i].connId = connId;
+      memcpy(_conns[i].bda, bda, 6);
+      refreshConnectionState();
+      return &_conns[i];
+    }
+  }
+  return nullptr;
+}
+
+void BleLock::removeConn(uint16_t connId) {
+  BleConn *conn = findConn(connId);
+  if (conn == nullptr) {
+    return;
+  }
+  conn->active = false;
+  conn->owner = false;
+  conn->pendingDisconnect = false;
+  conn->waitingAuth = false;
+  refreshConnectionState();
+}
+
+void BleLock::refreshConnectionState() {
+  bool anyConnected = false;
+  bool anyOwner = false;
+  for (int i = 0; i < MAX_BLE_CONNS; i++) {
+    if (!_conns[i].active) {
+      continue;
+    }
+    anyConnected = true;
+    if (_conns[i].owner) {
+      anyOwner = true;
+    }
+  }
+  _bleConnected = anyConnected;
+  _ownerAuthenticated = anyOwner;
+}
+
+bool BleLock::isOwnerConnection(uint16_t connId) const {
+  const BleConn *conn = findConn(connId);
+  return conn != nullptr && conn->owner;
+}
+
+bool BleLock::isOwnerConnection(const uint8_t *bda) const {
+  for (int i = 0; i < MAX_BLE_CONNS; i++) {
+    if (_conns[i].active && memcmp(_conns[i].bda, bda, 6) == 0) {
+      return _conns[i].owner;
+    }
+  }
+  return false;
 }
 
 void BleLock::setupBle() {
@@ -352,6 +480,7 @@ void BleLock::startAdvertising() {
   BLEAdvertising *advertising = BLEDevice::getAdvertising();
   if (!_advertisingConfigured) {
     advertising->addServiceUUID(_hidDevice->hidService()->getUUID());
+    advertising->addServiceUUID(BLE_ADMIN_SERVICE_UUID);
     advertising->setAppearance(HID_KEYBOARD);
     advertising->setScanResponse(true);
     advertising->setMinPreferred(0x06);
@@ -393,6 +522,11 @@ void BleLock::clearOwnerAndBonds() {
   _ownerIrkIsSet = false;
   _ownerAuthenticated = false;
   _relayOffGraceActive = false;
+  for (int i = 0; i < MAX_BLE_CONNS; i++) {
+    _conns[i].owner = false;
+    _conns[i].waitingAuth = false;
+  }
+  refreshConnectionState();
   _relay.set(false);
   debug.event(DIAG_EVENT_OWNER_CLEAR, 0);
 
@@ -456,8 +590,16 @@ bool BleLock::learnOwnerFromSingleBond(const String &reason) {
   String identityAddress = addressToString(device.bond_key.pid_key.static_addr);
   String bondedIrk = bondIrkToString(device);
   bool bondMatchesSavedOwner = isOwnerAddress(bondedAddress) ||
-                               isOwnerAddress(identityAddress) ||
-                               (_activePeerAddress.length() > 0 && isOwnerAddress(_activePeerAddress));
+                               isOwnerAddress(identityAddress);
+  if (!bondMatchesSavedOwner) {
+    for (int i = 0; i < MAX_BLE_CONNS; i++) {
+      if (_conns[i].active &&
+          isOwnerAddress(addressToString(_conns[i].bda))) {
+        bondMatchesSavedOwner = true;
+        break;
+      }
+    }
+  }
   if (!bondMatchesSavedOwner) {
     logLine("Owner IRK not learned (" + reason + "): the only bond does not match saved owner");
     return false;

@@ -24,11 +24,35 @@ public:
     bool hasOwner() const { return _ownerIsSet; }
     bool ownerIrkIsSet() const { return _ownerIrkIsSet; }
 
+    BLEServer *server() const { return _bleServer; }
+    bool isOwnerConnection(uint16_t connId) const;
+    bool isOwnerConnection(const uint8_t *bda) const;
+
     // Make friends with Callbacks so they can access private members
     friend class RelayServerCallbacks;
     friend class RelaySecurityCallbacks;
 
 private:
+    static const int MAX_BLE_CONNS = 3;
+
+    struct BleConn {
+        bool active = false;
+        bool owner = false;
+        bool pendingDisconnect = false;
+        bool waitingAuth = false;
+        bool firstOwner = false;
+        uint16_t connId = 0xFFFF;
+        uint8_t bda[6] = {0, 0, 0, 0, 0, 0};
+        unsigned long authStartedMs = 0;
+    };
+
+    BleConn *findConn(uint16_t connId);
+    const BleConn *findConn(uint16_t connId) const;
+    BleConn *findConn(const uint8_t *bda);
+    BleConn *addConn(uint16_t connId, const uint8_t *bda);
+    void removeConn(uint16_t connId);
+    void refreshConnectionState();
+
     void setupBle();
     void startAdvertising();
     void loadOwner();
@@ -64,17 +88,10 @@ private:
     bool _ownerIsSet = false;
     bool _ownerIrkIsSet = false;
     bool _ownerAuthenticated = false;
-    bool _waitingForUnknownAuth = false;
-    bool _waitingForFirstOwnerAuth = false;
     bool _relayOffGraceActive = false;
     bool _relayGraceKeepLogged = false;
-    bool _disconnectPending = false;
     bool _moving = false;
-    uint16_t _activeConnId = 0xFFFF;
-    esp_bd_addr_t _activePeerBdAddr;
-    String _activePeerAddress;
-    unsigned long _firstOwnerAuthStartedMs = 0;
-    unsigned long _unknownAuthStartedMs = 0;
+    BleConn _conns[MAX_BLE_CONNS];
     unsigned long _relayOffAtMs = 0;
     String _ownerAddress;
     String _ownerIrk;
