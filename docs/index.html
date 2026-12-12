@@ -657,7 +657,6 @@ $("connectBtn").addEventListener("click", () => {
 $("ignToggle").addEventListener("click", () => {
   if (!commandChar) { toast("Сначала подключитесь"); return; }
   const want = !relayOn;
-  if (want && !confirm("Включить зажигание?")) return;
   ignPendingUntil = Date.now() + 1800;
   renderIgnition(want);
   send(want ? "relay on" : "relay off").catch((e) => {

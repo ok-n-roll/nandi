@@ -460,6 +460,27 @@ bool WebServerManager::ensureStaConnected(uint16_t timeoutSeconds) {
   return false;
 }
 
+static void parseSemVer(String s, int &major, int &minor) {
+  s.trim();
+  while (s.startsWith("v") || s.startsWith("V") || s.startsWith("-") || s.startsWith(" ")) {
+    s = s.substring(1);
+  }
+  int dot = s.indexOf('.');
+  if (dot >= 0) {
+    major = s.substring(0, dot).toInt();
+    minor = s.substring(dot + 1).toInt();
+  } else {
+    int val = s.toInt();
+    if (val >= 7) {
+      major = 0;
+      minor = val - 6; // legacy integer: 7 -> 0.1, 8 -> 0.2, etc.
+    } else {
+      major = 0;
+      minor = val;
+    }
+  }
+}
+
 void WebServerManager::checkAutoUpdate(bool manual) {
   if (_wifiSsid.length() == 0) {
     Serial.println("OTA skipped: Wi-Fi credentials are not configured.");
@@ -510,13 +531,25 @@ void WebServerManager::checkAutoUpdate(bool manual) {
     if (httpCode == HTTP_CODE_OK) {
       String payload = http.getString();
       payload.trim();
-      int remoteVer = payload.toInt();
-      Serial.printf("GitHub Version: %d (Current: %d)\n", remoteVer, FIRMWARE_VERSION_NUM);
 
-      if (remoteVer > FIRMWARE_VERSION_NUM) {
+      int remoteMajor = 0, remoteMinor = 0;
+      parseSemVer(payload, remoteMajor, remoteMinor);
+
+      Serial.printf("GitHub Version: %s -> %d.%d (Current: %s / %d.%d)\n",
+                    payload.c_str(), remoteMajor, remoteMinor,
+                    FIRMWARE_VERSION, FIRMWARE_VERSION_MAJOR, FIRMWARE_VERSION_MINOR);
+
+      bool isNewer = (remoteMajor > FIRMWARE_VERSION_MAJOR) ||
+                     (remoteMajor == FIRMWARE_VERSION_MAJOR && remoteMinor > FIRMWARE_VERSION_MINOR);
+
+      if (isNewer) {
         Serial.println("New version detected on GitHub! Starting auto-update...");
-        debug.event(DIAG_EVENT_OTA_AVAILABLE, (uint32_t)remoteVer);
-        _display.showOTAMessage("NEW VERSION v-" + String(remoteVer) + "!");
+        debug.event(DIAG_EVENT_OTA_AVAILABLE, (uint32_t)(remoteMajor * 1000 + remoteMinor));
+        String label = payload;
+        if (label == "7") label = "v-0.1";
+        else if (label == "8") label = "v-0.2";
+        else if (!label.startsWith("v")) label = "v-" + label;
+        _display.showOTAMessage("NEW VERSION " + label + "!");
         delay(2000);
         handleCloudUpdate();
       } else {
