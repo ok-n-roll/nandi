@@ -272,28 +272,13 @@ async function requestNandi() {
   throw last;
 }
 
-async function connect() {
-  if (!navigator.bluetooth) {
-    toast("Web Bluetooth не поддерживается. Откройте в Bluefy.");
-    log("navigator.bluetooth отсутствует");
-    return;
-  }
-
-  log("Web Bluetooth доступен" +
-      (navigator.bluetooth.getDevices ? " (getDevices есть)" : " (getDevices нет)"));
-  if (navigator.bluetooth.getAvailability) {
-    try { log("Bluetooth доступен: " + (await navigator.bluetooth.getAvailability())); } catch (e) {}
-  }
-
-  let step = "поиск устройства";
+async function openDevice(selected) {
+  let step = "gatt.connect";
   let server;
   try {
-    device = await requestNandi();
-    if (!device) throw new Error("requestDevice вернул пусто");
-    log("Выбрано: " + (device.name || "(без имени)") + " / " + device.id);
+    device = selected;
     device.addEventListener("gattserverdisconnected", onDisconnected);
 
-    step = "gatt.connect";
     server = await device.gatt.connect();
 
     step = "getPrimaryService(FFE0)";
@@ -312,26 +297,85 @@ async function connect() {
     telemetryChar.addEventListener("characteristicvaluechanged", onTelemetry);
     responseChar.addEventListener("characteristicvaluechanged", onResponse);
 
+    try { localStorage.setItem("nandi.deviceId", device.id); } catch (e) {}
+
     setConnected(true, device.name || "Nandi");
     log("Подключено: " + (device.name || "Nandi"));
     toast("Подключено");
     setTimeout(() => send("status").catch(() => {}), 600);
+    return true;
   } catch (e) {
-    console.error("[ble] connect failed", e);
-    if (e && e.name === "NotFoundError") {
-      log("Выбор устройства отменён.");
-      return;
-    }
+    console.error("[ble] open failed at " + step, e);
     log("Ошибка на шаге: " + step + " → " + bleError(e));
     toast("Ошибка (" + step + "): " + bleError(e));
-    if (step === "поиск устройства") {
-      log("Проверь: Bluetooth на iPhone включён; Настройки → Bluefy → Bluetooth разрешён; " +
-          "страница открыта именно в Bluefy и на переднем плане.");
-    }
     try { if (server) server.disconnect(); } catch (err) {}
     device = null;
     commandChar = telemetryChar = responseChar = null;
     setConnected(false);
+    return false;
+  }
+}
+
+async function connect() {
+  if (!navigator.bluetooth) {
+    toast("Web Bluetooth не поддерживается. Откройте в Bluefy.");
+    log("navigator.bluetooth отсутствует");
+    return;
+  }
+
+  log("Web Bluetooth доступен" +
+      (navigator.bluetooth.getDevices ? " (getDevices есть)" : " (getDevices нет)"));
+  if (navigator.bluetooth.getAvailability) {
+    try { log("Bluetooth доступен: " + (await navigator.bluetooth.getAvailability())); } catch (e) {}
+  }
+
+  let selected;
+  try {
+    selected = await requestNandi();
+  } catch (e) {
+    console.error("[ble] requestDevice failed", e);
+    if (e && e.name === "NotFoundError") {
+      log("Выбор устройства отменён.");
+      return;
+    }
+    log("Ошибка на шаге: поиск устройства → " + bleError(e));
+    toast("Ошибка (поиск устройства): " + bleError(e));
+    log("Проверь: Bluetooth на iPhone включён; Настройки → Bluefy → Bluetooth разрешён; " +
+        "страница открыта именно в Bluefy и на переднем плане.");
+    return;
+  }
+
+  if (!selected) {
+    toast("Устройство не выбрано");
+    return;
+  }
+  log("Выбрано: " + (selected.name || "(без имени)") + " / " + selected.id);
+  await openDevice(selected);
+}
+
+// Apple/Bluefy usually cannot return previously granted devices after a full
+// page reload (no getDevices), so auto-connect works only where it is
+// supported. Otherwise the user has to pick Nandi once per page load.
+async function tryAutoConnect() {
+  if (!navigator.bluetooth || !navigator.bluetooth.getDevices) {
+    log("Автоподключение недоступно (Bluefy не поддерживает getDevices). Нажми «Подключиться» один раз.");
+    return;
+  }
+  try {
+    const list = await navigator.bluetooth.getDevices();
+    let savedId = "";
+    try { savedId = localStorage.getItem("nandi.deviceId") || ""; } catch (e) {}
+    const found = list.find((d) => (savedId && d.id === savedId) || d.name === "Nandi");
+    if (!found) {
+      log("Сохранённое устройство не найдено. Нажми «Подключиться».");
+      return;
+    }
+    log("Автоподключение к " + (found.name || found.id) + "…");
+    if (!(await openDevice(found))) {
+      log("Автоподключение не удалось. Нажми «Подключиться».");
+    }
+  } catch (e) {
+    log("Автоподключение: " + bleError(e));
   }
 }
 
@@ -472,13 +516,49 @@ $("btnClearOwner").addEventListener("click", () => {
 $("btnReboot").addEventListener("click", () => {
   if (confirm("Перезагрузить плату?")) send("reboot").catch((e) => toast("Ошибка: " + bleError(e)));
 });
+const WIFI_KEY = "nandi.wifi";
+
+function loadWifiFields() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(WIFI_KEY) || "null");
+    if (saved) {
+      $("ssid").value = saved.s || "";
+      $("pass").value = saved.p || "";
+    }
+  } catch (e) {}
+}
+
+function saveWifiFields(ssid, pass) {
+  try { localStorage.setItem(WIFI_KEY, JSON.stringify({ s: ssid, p: pass })); } catch (e) {}
+}
+
+loadWifiFields();
+
 $("btnSaveWifi").addEventListener("click", () => {
   const ssid = $("ssid").value.trim();
   const pass = $("pass").value;
   if (!ssid) { toast("Введите SSID"); return; }
   if (ssid.includes("|")) { toast("SSID не должен содержать |"); return; }
+  // Keep the fields filled after a page reload; the board also stores them in
+  // its own NVS via the "wifi" command below.
+  saveWifiFields(ssid, pass);
   send("wifi " + ssid + "|" + pass).catch((e) => toast("Ошибка: " + bleError(e)));
 });
+
+// Reconnect silently when returning to the tab. If the page was suspended
+// (not reloaded) the BluetoothDevice object still exists and can reconnect.
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState !== "visible" || !navigator.bluetooth) return;
+  if (device && !device.gatt.connected) {
+    await openDevice(device);
+  } else if (!device) {
+    tryAutoConnect();
+  }
+});
+
+if (navigator.bluetooth) {
+  setTimeout(tryAutoConnect, 300);
+}
 
 if (!navigator.bluetooth) {
   $("connectBtn").disabled = true;
