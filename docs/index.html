@@ -192,6 +192,7 @@ const MSG_LOG = 0x03;
 const MSG_COMMAND = 0x10;
 
 let device = null;
+let savedDevice = null; // previously granted device from getDevices()
 let commandChar = null;
 let telemetryChar = null;
 let responseChar = null;
@@ -224,7 +225,7 @@ function bleError(e) {
     const hints = {
       0: "неизвестная ошибка",
       1: "нет разрешения на Bluetooth",
-      2: "Bluetooth выключен или выбор отменён",
+      2: "Bluetooth выключен, выбор отменён или устройство занято",
       3: "устройство не найдено"
     };
     return "код " + e + (hints[e] ? " (" + hints[e] + ")" : "");
@@ -245,7 +246,9 @@ function setBadge(id, text, cls) {
 function setConnected(connected, name) {
   $("connDot").classList.toggle("on", connected);
   $("connText").textContent = connected ? (name || "подключено") : "нет связи";
-  $("connectBtn").textContent = connected ? "Отключиться" : "Подключиться по Bluetooth";
+  $("connectBtn").textContent = connected
+    ? "Отключиться"
+    : (savedDevice ? "Подключиться к " + (savedDevice.name || "Nandi") : "Подключиться по Bluetooth");
   $("live").classList.toggle("hidden", !connected);
 }
 
@@ -272,7 +275,8 @@ async function requestNandi() {
   throw last;
 }
 
-async function openDevice(selected) {
+async function openDevice(selected, options = {}) {
+  const quiet = !!options.quiet;
   let step = "gatt.connect";
   let server;
   try {
@@ -297,6 +301,7 @@ async function openDevice(selected) {
     telemetryChar.addEventListener("characteristicvaluechanged", onTelemetry);
     responseChar.addEventListener("characteristicvaluechanged", onResponse);
 
+    savedDevice = device;
     try { localStorage.setItem("nandi.deviceId", device.id); } catch (e) {}
 
     setConnected(true, device.name || "Nandi");
@@ -307,7 +312,7 @@ async function openDevice(selected) {
   } catch (e) {
     console.error("[ble] open failed at " + step, e);
     log("Ошибка на шаге: " + step + " → " + bleError(e));
-    toast("Ошибка (" + step + "): " + bleError(e));
+    if (!quiet) toast("Ошибка (" + step + "): " + bleError(e));
     try { if (server) server.disconnect(); } catch (err) {}
     device = null;
     commandChar = telemetryChar = responseChar = null;
@@ -327,6 +332,14 @@ async function connect() {
       (navigator.bluetooth.getDevices ? " (getDevices есть)" : " (getDevices нет)"));
   if (navigator.bluetooth.getAvailability) {
     try { log("Bluetooth доступен: " + (await navigator.bluetooth.getAvailability())); } catch (e) {}
+  }
+
+  // If we already know the device from a previous grant, try it first. Bluefy
+  // sometimes allows this from a tap, avoiding the device chooser entirely.
+  if (savedDevice && !savedDevice.gatt.connected) {
+    log("Пробую сохранённое устройство без выбора…");
+    if (await openDevice(savedDevice, { quiet: true })) return;
+    log("Сохранённое устройство не открылось, показываю выбор.");
   }
 
   let selected;
@@ -353,12 +366,13 @@ async function connect() {
   await openDevice(selected);
 }
 
-// Apple/Bluefy usually cannot return previously granted devices after a full
-// page reload (no getDevices), so auto-connect works only where it is
-// supported. Otherwise the user has to pick Nandi once per page load.
-async function tryAutoConnect() {
-  if (!navigator.bluetooth || !navigator.bluetooth.getDevices) {
-    log("Автоподключение недоступно (Bluefy не поддерживает getDevices). Нажми «Подключиться» один раз.");
+// Find a previously granted device without connecting. Bluefy usually refuses
+// a silent gatt.connect() without a fresh tap, so we only remember the device
+// and let the "Подключиться" button reuse it on the next tap.
+async function probeSavedDevice() {
+  if (!navigator.bluetooth) return;
+  if (!navigator.bluetooth.getDevices) {
+    log("Bluefy не поддерживает getDevices — выбери Nandi в списке один раз.");
     return;
   }
   try {
@@ -370,12 +384,11 @@ async function tryAutoConnect() {
       log("Сохранённое устройство не найдено. Нажми «Подключиться».");
       return;
     }
-    log("Автоподключение к " + (found.name || found.id) + "…");
-    if (!(await openDevice(found))) {
-      log("Автоподключение не удалось. Нажми «Подключиться».");
-    }
+    savedDevice = found;
+    $("connectBtn").textContent = "Подключиться к " + (found.name || "Nandi");
+    log("Устройство уже известно. Нажми «Подключиться» — выбор из списка не потребуется.");
   } catch (e) {
-    log("Автоподключение: " + bleError(e));
+    log("Поиск сохранённого устройства: " + bleError(e));
   }
 }
 
@@ -550,14 +563,14 @@ $("btnSaveWifi").addEventListener("click", () => {
 document.addEventListener("visibilitychange", async () => {
   if (document.visibilityState !== "visible" || !navigator.bluetooth) return;
   if (device && !device.gatt.connected) {
-    await openDevice(device);
+    await openDevice(device, { quiet: true });
   } else if (!device) {
-    tryAutoConnect();
+    probeSavedDevice();
   }
 });
 
 if (navigator.bluetooth) {
-  setTimeout(tryAutoConnect, 300);
+  setTimeout(probeSavedDevice, 300);
 }
 
 if (!navigator.bluetooth) {
