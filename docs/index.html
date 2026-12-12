@@ -96,6 +96,16 @@
     pointer-events: none; z-index: 10;
   }
   .toast.show { opacity: 1; }
+  .ignition-label { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin-bottom: 8px; }
+  .ign-switch {
+    width: 100%; height: 74px; border-radius: 16px;
+    border: 2px solid #30363d; background: var(--panel2);
+    font-size: 22px; font-weight: 800; letter-spacing: .08em;
+    color: var(--muted); transition: background .15s, border-color .15s, color .15s;
+  }
+  .ign-switch.on {
+    background: rgba(63,185,80,.18); border-color: var(--green); color: var(--green);
+  }
   a { color: var(--accent); }
 </style>
 </head>
@@ -114,6 +124,11 @@
 </div>
 
 <div id="live" class="hidden">
+  <div class="card">
+    <div class="ignition-label">Зажигание</div>
+    <button id="ignToggle" class="ign-switch" aria-pressed="false">ВЫКЛ</button>
+  </div>
+
   <div class="card">
     <div class="speed"><b id="speed">0</b><span>км/ч</span></div>
     <div class="row" style="margin-top:8px">
@@ -198,6 +213,7 @@ let telemetryChar = null;
 let responseChar = null;
 const rx = { telemetry: null, response: null };
 let toastTimer = 0;
+let relayOn = false;
 
 const $ = (id) => document.getElementById(id);
 
@@ -472,11 +488,21 @@ function render(raw) {
   setBadge("resetReason", t.rst || "—", "");
   setBadge("gpsFix", t.fix ? "есть" : "нет", t.fix ? "ok" : "bad");
   setBadge("relayBadge", t.relay ? "вкл" : "выкл", t.relay ? "ok" : "");
+  renderIgnition(!!t.relay);
+  if (t.ssid && !$("ssid").value) $("ssid").value = t.ssid;
   setBadge("wifiState", (t.ap ? "AP" : "") + (t.ap && t.sta ? " / " : "") + (t.sta ? "STA " + (t.ip || "") : ""), t.sta ? "ok" : "");
   setBadge("otaState", t.ota >= 0 ? t.ota + "%" : "—", t.ota >= 0 ? "ok" : "");
   if (!t.auth) {
     $("connText").textContent = "связь есть, нет авторизации";
   }
+}
+
+function renderIgnition(on) {
+  relayOn = !!on;
+  const b = $("ignToggle");
+  b.classList.toggle("on", relayOn);
+  b.setAttribute("aria-pressed", relayOn ? "true" : "false");
+  b.textContent = relayOn ? "ВКЛ" : "ВЫКЛ";
 }
 
 function formatUptime(seconds) {
@@ -510,6 +536,16 @@ async function send(command) {
 $("connectBtn").addEventListener("click", () => {
   if (device && device.gatt.connected) disconnect();
   else connect();
+});
+$("ignToggle").addEventListener("click", () => {
+  if (!commandChar) { toast("Сначала подключитесь"); return; }
+  const want = !relayOn;
+  if (want && !confirm("Включить зажигание?")) return;
+  renderIgnition(want);
+  send(want ? "relay on" : "relay off").catch((e) => {
+    renderIgnition(!want);
+    toast("Ошибка: " + bleError(e));
+  });
 });
 $("btnStatus").addEventListener("click", () => send("status").catch((e) => toast("Ошибка: " + bleError(e))));
 $("btnDiag").addEventListener("click", () => send("diag").catch((e) => toast("Ошибка: " + bleError(e))));

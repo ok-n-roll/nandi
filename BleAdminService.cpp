@@ -113,7 +113,7 @@ void BleAdminService::loop() {
 
 String BleAdminService::telemetryJson() {
   String out;
-  out.reserve(320);
+  out.reserve(384);
   out += "{\"v\":\"";
   out += FIRMWARE_VERSION;
   out += "\",\"up\":";
@@ -163,7 +163,9 @@ String BleAdminService::telemetryJson() {
                                              ? String(_web.otaProgress())
                                              : String(0))
                                 : String(-1);
-  out += "}";
+  out += ",\"ssid\":\"";
+  out += jsonEscape(_web.wifiSsid());
+  out += "\"}";
   return out;
 }
 
@@ -291,6 +293,21 @@ void BleAdminService::processCommand(uint16_t connId, const String &commandRaw) 
 
   if (command == "status") {
     queueResponse(telemetryJson());
+    return;
+  }
+
+  // Ignition relay control. Only the authenticated owner can reach this
+  // point (checked above). Turning the ignition ON is explicit, so the phone
+  // must confirm it in the UI.
+  if (command == "relay on" || command == "ignition on") {
+    _relay.set(true);
+    queueResponse("ok relay on");
+    return;
+  }
+
+  if (command == "relay off" || command == "ignition off") {
+    _relay.set(false);
+    queueResponse("ok relay off");
     return;
   }
 
