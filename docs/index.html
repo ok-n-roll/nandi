@@ -181,10 +181,10 @@
 <div id="toast" class="toast"></div>
 
 <script>
-const SERVICE_UUID = 0xffe0;
-const TELEMETRY_UUID = 0xffe1;
-const COMMAND_UUID = 0xffe2;
-const RESPONSE_UUID = 0xffe3;
+const SERVICE_UUID = "0000ffe0-0000-1000-8000-00805f9b34fb";
+const TELEMETRY_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb";
+const COMMAND_UUID = "0000ffe2-0000-1000-8000-00805f9b34fb";
+const RESPONSE_UUID = "0000ffe3-0000-1000-8000-00805f9b34fb";
 const CHUNK = 17;
 const MSG_TELEMETRY = 0x01;
 const MSG_RESPONSE = 0x02;
@@ -218,9 +218,22 @@ function log(text) {
 // Web Bluetooth exceptions often have an empty .message on iOS, so surface
 // the standard DOMException name (SecurityError, NotSupportedError, ...).
 function bleError(e) {
+  // Bluefy on iOS often rejects with a plain number instead of a DOMException
+  // (e.g. 2 = Bluetooth is off or the device chooser was cancelled).
+  if (typeof e === "number") {
+    const hints = {
+      0: "неизвестная ошибка",
+      1: "нет разрешения на Bluetooth",
+      2: "Bluetooth выключен или выбор отменён",
+      3: "устройство не найдено"
+    };
+    return "код " + e + (hints[e] ? " (" + hints[e] + ")" : "");
+  }
+  if (typeof e === "string") return e;
   const name = (e && e.name) ? e.name : "Error";
+  const code = (e && e.code !== undefined) ? " code=" + e.code : "";
   const msg = (e && e.message) ? e.message : "";
-  return msg ? (name + " — " + msg) : name;
+  return (name + code) + (msg ? (" — " + msg) : "");
 }
 
 function setBadge(id, text, cls) {
@@ -237,21 +250,26 @@ function setConnected(connected, name) {
 }
 
 async function requestNandi() {
-  // Prefer matching by name and by the admin service UUID. Some Bluefy/iOS
-  // builds only accept one of these forms, so fall back to the full list.
-  try {
-    return await navigator.bluetooth.requestDevice({
-      filters: [{ namePrefix: "Nandi" }, { services: [SERVICE_UUID] }],
-      optionalServices: [SERVICE_UUID]
-    });
-  } catch (e) {
-    if (e && e.name === "NotFoundError") throw e; // user cancelled
-    log("Фильтр не сработал (" + bleError(e) + "), открываю общий список…");
-    return await navigator.bluetooth.requestDevice({
-      acceptAllDevices: true,
-      optionalServices: [SERVICE_UUID]
-    });
+  // Bluefy is picky: keep filters simple (name only) and pass the admin UUID as
+  // a full 128-bit optional service. Try progressively looser filters.
+  const optionalServices = [SERVICE_UUID];
+  const attempts = [
+    { filters: [{ namePrefix: "Nandi" }, { name: "Nandi" }], optionalServices },
+    { filters: [{ name: "Nandi" }], optionalServices },
+    { acceptAllDevices: true, optionalServices }
+  ];
+  let last = null;
+  for (let i = 0; i < attempts.length; i++) {
+    try {
+      return await navigator.bluetooth.requestDevice(attempts[i]);
+    } catch (e) {
+      last = e;
+      // 2 = Bluefy: Bluetooth off or chooser cancelled; NotFoundError = cancel.
+      if (e === 2 || (e && e.name === "NotFoundError")) throw e;
+      log("Попытка " + (i + 1) + " не удалась: " + bleError(e));
+    }
   }
+  throw last;
 }
 
 async function connect() {
@@ -306,6 +324,10 @@ async function connect() {
     }
     log("Ошибка на шаге: " + step + " → " + bleError(e));
     toast("Ошибка (" + step + "): " + bleError(e));
+    if (step === "поиск устройства") {
+      log("Проверь: Bluetooth на iPhone включён; Настройки → Bluefy → Bluetooth разрешён; " +
+          "страница открыта именно в Bluefy и на переднем плане.");
+    }
     try { if (server) server.disconnect(); } catch (err) {}
     device = null;
     commandChar = telemetryChar = responseChar = null;
