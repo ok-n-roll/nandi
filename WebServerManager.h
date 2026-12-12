@@ -28,6 +28,7 @@ public:
   void requestOtaCheck();
 
 private:
+  void startWebServer();
   void handleCloudUpdate();
   void checkAutoUpdate(bool manual = false);
   bool ensureStaConnected(uint16_t timeoutSeconds);
@@ -41,9 +42,10 @@ private:
 
   bool _triggerCloudUpdate = false;
   bool _triggerOtaCheck = false;
-  bool _wifiActive = true;
-  bool _apActive = true;
+  bool _wifiActive = false;
+  bool _apActive = false;
   bool _staConnected = false;
+  bool _webStarted = false;
   bool _otaInProgress = false;
   int _otaPercent = -1;
   unsigned long _wifiOnTime = 0;

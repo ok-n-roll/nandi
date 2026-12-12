@@ -42,17 +42,32 @@ String WebServerManager::staIp() const {
 }
 
 void WebServerManager::startServiceMode(unsigned long durationMs) {
+  // BLE is the primary channel. Bring the Wi-Fi driver up only here, on an
+  // explicit request, never during boot.
   WiFi.mode(WIFI_AP_STA);
   if (!_apActive) {
     WiFi.softAP("Nandi", "oprst8090");
     _apActive = true;
     debug.event(DIAG_EVENT_WIFI_AP_ON, 2);
   }
+  startWebServer();
   _wifiActive = true;
   _lastActivityMs = millis();
   _serviceModeUntil = millis() + durationMs;
   Serial.println("Service mode enabled from BLE admin. AP stays up for " +
                  String(durationMs / 60000UL) + " min.");
+}
+
+void WebServerManager::startWebServer() {
+  if (_webStarted) {
+    return;
+  }
+  // NetworkServer::begin() opens a lwIP socket, so it must only be called
+  // after the Wi-Fi/TCP-IP stack has been initialised (AP or STA up).
+  ElegantOTA.begin(&_server);
+  _server.begin();
+  _webStarted = true;
+  Serial.println("Web server started.");
 }
 
 void WebServerManager::requestOtaCheck() { _triggerOtaCheck = true; }
@@ -70,11 +85,14 @@ void WebServerManager::begin() {
     _firmwareUrl = "https://raw.githubusercontent.com/ok-n-roll/nandi/main/build/Nandi.ino.bin";
   }
 
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP("Nandi", "oprst8090");
-  debug.event(DIAG_EVENT_WIFI_AP_ON, 0);
-  _wifiActive = true;
-  _wifiOnTime = millis();
+  // Wi-Fi is now an on-demand service channel only. Starting the SoftAP at
+  // boot while the BLE stack is already up crashed the radio
+  // (LoadProhibited in ieee80211_hostap_attach / wifi_softap_start) and burned
+  // battery. The AP/web server is brought up only by startServiceMode() or by
+  // an explicit OTA request, and the BLE link stays the primary channel.
+  _apActive = false;
+  _wifiActive = false;
+  _staConnected = false;
   _lastActivityMs = millis();
 
   if (_wifiSsid.length() > 0) {
@@ -331,9 +349,9 @@ void WebServerManager::begin() {
 
   ElegantOTA.onStart([this]() { _bleLock.stop(); });
 
-  ElegantOTA.begin(&_server);
-  _server.begin();
-  Serial.println("Web server started.");
+  // The HTTP server is started lazily by startWebServer() once an interface
+  // (SoftAP or STA) is up. Starting it here would assert inside lwIP because
+  // the TCP/IP stack is not initialised while Wi-Fi is off.
 }
 
 void WebServerManager::loop() {
@@ -362,7 +380,11 @@ void WebServerManager::loop() {
   // The auto-update check is independent of a permanent STA connection.
   // checkAutoUpdate() connects to the saved AP only when it is safe and then
   // disconnects again.
-  if (millis() - _lastAutoCheckMs > 300000) { // Periodic check every 5 minutes
+  // Never bring the Wi-Fi radio up while a BLE client is connected or the
+  // ignition is on: that coexistence start is what crashed the chip. An
+  // explicit OTA check from the BLE admin still works when the user asks.
+  if (!_bleLock.isConnected() && !_relay.isOn() &&
+      millis() - _lastAutoCheckMs > 300000) { // Periodic check every 5 minutes
     _lastAutoCheckMs = millis();
     checkAutoUpdate();
   }
@@ -427,6 +449,7 @@ bool WebServerManager::ensureStaConnected(uint16_t timeoutSeconds) {
   if (WiFi.status() == WL_CONNECTED) {
     _staConnected = true;
     _wifiActive = true;
+    startWebServer();
     debug.event(DIAG_EVENT_WIFI_STA_CONNECT, (uint32_t)WiFi.status());
     return true;
   }

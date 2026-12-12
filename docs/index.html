@@ -215,6 +215,14 @@ function log(text) {
   el.scrollTop = el.scrollHeight;
 }
 
+// Web Bluetooth exceptions often have an empty .message on iOS, so surface
+// the standard DOMException name (SecurityError, NotSupportedError, ...).
+function bleError(e) {
+  const name = (e && e.name) ? e.name : "Error";
+  const msg = (e && e.message) ? e.message : "";
+  return msg ? (name + " — " + msg) : name;
+}
+
 function setBadge(id, text, cls) {
   const el = $(id);
   el.textContent = text;
@@ -234,14 +242,18 @@ async function connect() {
     return;
   }
   try {
+    if (!navigator.bluetooth.getDevices) {
+      log("Web Bluetooth без getDevices — выберите Nandi в списке.");
+    }
     device = await navigator.bluetooth.requestDevice({
-      filters: [{ services: [SERVICE_UUID] }],
+      filters: [{ namePrefix: "Nandi" }, { services: [SERVICE_UUID] }],
       optionalServices: [SERVICE_UUID]
     });
     device.addEventListener("gattserverdisconnected", onDisconnected);
     await openGatt();
   } catch (e) {
-    if (e && e.name !== "NotFoundError") toast("Ошибка: " + e.message);
+    console.error("[ble] connect failed", e);
+    if (e && e.name !== "NotFoundError") toast("Ошибка: " + bleError(e));
   }
 }
 
@@ -382,30 +394,30 @@ $("connectBtn").addEventListener("click", () => {
   if (device && device.gatt.connected) disconnect();
   else connect();
 });
-$("btnStatus").addEventListener("click", () => send("status").catch((e) => toast(e.message)));
-$("btnDiag").addEventListener("click", () => send("diag").catch((e) => toast(e.message)));
+$("btnStatus").addEventListener("click", () => send("status").catch((e) => toast("Ошибка: " + bleError(e))));
+$("btnDiag").addEventListener("click", () => send("diag").catch((e) => toast("Ошибка: " + bleError(e))));
 $("btnDaily").addEventListener("click", () => {
-  if (confirm("Сбросить суточный пробег?")) send("reset_daily").catch((e) => toast(e.message));
+  if (confirm("Сбросить суточный пробег?")) send("reset_daily").catch((e) => toast("Ошибка: " + bleError(e)));
 });
 $("btnService").addEventListener("click", () => {
-  if (confirm("Сбросить сервисный пробег?")) send("reset_service").catch((e) => toast(e.message));
+  if (confirm("Сбросить сервисный пробег?")) send("reset_service").catch((e) => toast("Ошибка: " + bleError(e)));
 });
-$("btnServiceMode").addEventListener("click", () => send("service_mode").catch((e) => toast(e.message)));
-$("btnOta").addEventListener("click", () => send("ota_check").catch((e) => toast(e.message)));
+$("btnServiceMode").addEventListener("click", () => send("service_mode").catch((e) => toast("Ошибка: " + bleError(e))));
+$("btnOta").addEventListener("click", () => send("ota_check").catch((e) => toast("Ошибка: " + bleError(e))));
 $("btnClearOwner").addEventListener("click", () => {
   if (confirm("Отвязать владельца? Зажигание выключится, плата перезагрузится.")) {
-    send("clear_owner").catch((e) => toast(e.message));
+    send("clear_owner").catch((e) => toast("Ошибка: " + bleError(e)));
   }
 });
 $("btnReboot").addEventListener("click", () => {
-  if (confirm("Перезагрузить плату?")) send("reboot").catch((e) => toast(e.message));
+  if (confirm("Перезагрузить плату?")) send("reboot").catch((e) => toast("Ошибка: " + bleError(e)));
 });
 $("btnSaveWifi").addEventListener("click", () => {
   const ssid = $("ssid").value.trim();
   const pass = $("pass").value;
   if (!ssid) { toast("Введите SSID"); return; }
   if (ssid.includes("|")) { toast("SSID не должен содержать |"); return; }
-  send("wifi " + ssid + "|" + pass).catch((e) => toast(e.message));
+  send("wifi " + ssid + "|" + pass).catch((e) => toast("Ошибка: " + bleError(e)));
 });
 
 if (!navigator.bluetooth) {
