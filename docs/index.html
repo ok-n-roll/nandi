@@ -236,43 +236,81 @@ function setConnected(connected, name) {
   $("live").classList.toggle("hidden", !connected);
 }
 
-async function connect() {
-  if (!navigator.bluetooth) {
-    toast("Web Bluetooth не поддерживается. Откройте в Bluefy.");
-    return;
-  }
+async function requestNandi() {
+  // Prefer matching by name and by the admin service UUID. Some Bluefy/iOS
+  // builds only accept one of these forms, so fall back to the full list.
   try {
-    if (!navigator.bluetooth.getDevices) {
-      log("Web Bluetooth без getDevices — выберите Nandi в списке.");
-    }
-    device = await navigator.bluetooth.requestDevice({
+    return await navigator.bluetooth.requestDevice({
       filters: [{ namePrefix: "Nandi" }, { services: [SERVICE_UUID] }],
       optionalServices: [SERVICE_UUID]
     });
-    device.addEventListener("gattserverdisconnected", onDisconnected);
-    await openGatt();
   } catch (e) {
-    console.error("[ble] connect failed", e);
-    if (e && e.name !== "NotFoundError") toast("Ошибка: " + bleError(e));
+    if (e && e.name === "NotFoundError") throw e; // user cancelled
+    log("Фильтр не сработал (" + bleError(e) + "), открываю общий список…");
+    return await navigator.bluetooth.requestDevice({
+      acceptAllDevices: true,
+      optionalServices: [SERVICE_UUID]
+    });
   }
 }
 
-async function openGatt() {
-  const server = await device.gatt.connect();
-  const service = await server.getPrimaryService(SERVICE_UUID);
-  telemetryChar = await service.getCharacteristic(TELEMETRY_UUID);
-  commandChar = await service.getCharacteristic(COMMAND_UUID);
-  responseChar = await service.getCharacteristic(RESPONSE_UUID);
+async function connect() {
+  if (!navigator.bluetooth) {
+    toast("Web Bluetooth не поддерживается. Откройте в Bluefy.");
+    log("navigator.bluetooth отсутствует");
+    return;
+  }
 
-  await telemetryChar.startNotifications();
-  await responseChar.startNotifications();
-  telemetryChar.addEventListener("characteristicvaluechanged", onTelemetry);
-  responseChar.addEventListener("characteristicvaluechanged", onResponse);
+  log("Web Bluetooth доступен" +
+      (navigator.bluetooth.getDevices ? " (getDevices есть)" : " (getDevices нет)"));
+  if (navigator.bluetooth.getAvailability) {
+    try { log("Bluetooth доступен: " + (await navigator.bluetooth.getAvailability())); } catch (e) {}
+  }
 
-  setConnected(true, device.name || "Nandi");
-  log("Подключено: " + (device.name || "Nandi"));
-  toast("Подключено");
-  setTimeout(() => send("status").catch(() => {}), 600);
+  let step = "поиск устройства";
+  let server;
+  try {
+    device = await requestNandi();
+    if (!device) throw new Error("requestDevice вернул пусто");
+    log("Выбрано: " + (device.name || "(без имени)") + " / " + device.id);
+    device.addEventListener("gattserverdisconnected", onDisconnected);
+
+    step = "gatt.connect";
+    server = await device.gatt.connect();
+
+    step = "getPrimaryService(FFE0)";
+    const service = await server.getPrimaryService(SERVICE_UUID);
+
+    step = "getCharacteristic";
+    telemetryChar = await service.getCharacteristic(TELEMETRY_UUID);
+    commandChar = await service.getCharacteristic(COMMAND_UUID);
+    responseChar = await service.getCharacteristic(RESPONSE_UUID);
+
+    step = "startNotifications(FFE1)";
+    await telemetryChar.startNotifications();
+    step = "startNotifications(FFE3)";
+    await responseChar.startNotifications();
+
+    telemetryChar.addEventListener("characteristicvaluechanged", onTelemetry);
+    responseChar.addEventListener("characteristicvaluechanged", onResponse);
+
+    setConnected(true, device.name || "Nandi");
+    log("Подключено: " + (device.name || "Nandi"));
+    toast("Подключено");
+    setTimeout(() => send("status").catch(() => {}), 600);
+  } catch (e) {
+    console.error("[ble] connect failed", e);
+    if (e && e.name === "NotFoundError") {
+      log("Выбор устройства отменён.");
+      return;
+    }
+    log("Ошибка на шаге: " + step + " → " + bleError(e));
+    toast("Ошибка (" + step + "): " + bleError(e));
+    try { if (server) server.disconnect(); } catch (err) {}
+    device = null;
+    commandChar = telemetryChar = responseChar = null;
+    setConnected(false);
+  }
 }
 
 function onDisconnected() {
